@@ -11,6 +11,7 @@ interface ScrapedPreview {
   price: number | null;
   currency: string;
   imageUrl: string;
+  variantId?: string;
   partial?: boolean;
   message?: string;
 }
@@ -147,6 +148,7 @@ export const LinkScraperStage: React.FC<LinkScraperStageProps> = ({
         price: typeof data.price === 'number' ? data.price : null,
         currency: typeof data.currency === 'string' ? data.currency : 'EUR',
         imageUrl: typeof data.imageUrl === 'string' ? data.imageUrl : '',
+        variantId: typeof data.variantId === 'string' ? data.variantId : undefined,
         partial: Boolean(data.partial),
         message: typeof data.message === 'string' ? data.message : undefined,
       });
@@ -184,6 +186,7 @@ export const LinkScraperStage: React.FC<LinkScraperStageProps> = ({
         storeDomain: preview.storeDomain || 'shop.de',
         isTopWish: itemCount === 0,
         quantity: 1,
+        variantId: preview.variantId,
       });
       setUrlInput('');
       setPreview(null);

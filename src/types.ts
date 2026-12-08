@@ -25,6 +25,7 @@ export interface WishlistItem {
   storeDomain: string;
   isTopWish: boolean;
   quantity: number;
+  variantId?: string;
   createdAt: string;
   updatedAt: string;
 }

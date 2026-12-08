@@ -128,6 +128,26 @@ export const MomCheckoutView: React.FC<MomCheckoutViewProps> = ({
     };
   }, [activeShopIndex]);
 
+  const getStoreLaunchUrl = (shop: ShopGroup): string => {
+    const shopifyVariants = shop.items
+      .map((it) => it.variantId)
+      .filter((id): id is string => Boolean(id));
+
+    if (shopifyVariants.length > 0 && shop.shopDomain) {
+      const cartSpec = shopifyVariants.map((id) => `${id}:1`).join(',');
+      return `https://${shop.shopDomain}/cart/${cartSpec}`;
+    }
+
+    const firstProduct = shop.items[0]?.productUrl;
+    if (firstProduct) {
+      return firstProduct.startsWith('http://') || firstProduct.startsWith('https://')
+        ? firstProduct
+        : `https://${firstProduct}`;
+    }
+
+    return `https://${shop.shopDomain}`;
+  };
+
   const launchStorePopupSync = (url?: string) => {
     if (!url || !storePopupAnchorRef.current) return;
     try {
@@ -135,7 +155,7 @@ export const MomCheckoutView: React.FC<MomCheckoutViewProps> = ({
       storePopupAnchorRef.current.href = normalized;
       storePopupAnchorRef.current.click();
     } catch {
-      // fallback handled by manual <a> link inside the modal
+      // fallback handled by visible <a> button inside the Überwacher modal
     }
   };
 
@@ -254,10 +274,9 @@ export const MomCheckoutView: React.FC<MomCheckoutViewProps> = ({
     setReturnedFromStore(false);
     setActiveShopIndex(0);
 
-    // Synchronously launch Shop 1 in external browser tab / iOS Homescreen Safari Sheet
-    const firstUrl = groups[0]?.items[0]?.productUrl;
-    if (firstUrl) {
-      launchStorePopupSync(firstUrl);
+    // Synchronously launch Shop 1 real website in external browser tab / Homescreen Safari Sheet
+    if (groups[0]) {
+      launchStorePopupSync(getStoreLaunchUrl(groups[0]));
     }
   };
 
@@ -272,6 +291,22 @@ export const MomCheckoutView: React.FC<MomCheckoutViewProps> = ({
     }
   };
 
+  const handleAdvanceToNextShop = () => {
+    if (activeShopIndex === null) return;
+    const updated = shopQueue.map((g, idx) =>
+      idx === activeShopIndex ? { ...g, completed: true } : g
+    );
+    setShopQueue(updated);
+    const nextIdx = activeShopIndex + 1;
+    if (nextIdx < updated.length) {
+      setReturnedFromStore(false);
+      setActiveShopIndex(null);
+      window.setTimeout(() => {
+        setActiveShopIndex(nextIdx);
+      }, 200);
+    }
+  };
+
   const handleCompleteShopPopup = async () => {
     if (activeShopIndex === null) return;
     const updated = shopQueue.map((g, idx) =>
@@ -281,18 +316,14 @@ export const MomCheckoutView: React.FC<MomCheckoutViewProps> = ({
 
     const nextIdx = activeShopIndex + 1;
     if (nextIdx < updated.length) {
-      // Synchronously launch the next Store Pop-up inside user click gesture (works in Homescreen PWA too!)
-      const nextUrl = updated[nextIdx]?.items[0]?.productUrl;
-      if (nextUrl) {
-        launchStorePopupSync(nextUrl);
-      }
+      launchStorePopupSync(getStoreLaunchUrl(updated[nextIdx]));
       setReturnedFromStore(false);
       setActiveShopIndex(null);
       window.setTimeout(() => {
         setActiveShopIndex(nextIdx);
-      }, 240);
+      }, 220);
     } else {
-      // All shop windows finished! Complete order & launch Christmas Delivery Cinema
+      // All shop windows finished! Complete order & launch realistic Christmas Delivery Cinema
       setActiveShopIndex(null);
       setIsSubmitting(true);
       try {
@@ -377,17 +408,29 @@ export const MomCheckoutView: React.FC<MomCheckoutViewProps> = ({
           )}
 
           {selectedItems.length === 0 ? (
-            <div className="liquid-glass rounded-2xl border border-slate-200 dark:border-slate-800 p-8 text-center space-y-3">
+            <div className="liquid-glass-card rounded-2xl p-8 text-center space-y-3">
               <p className="text-base font-medium text-slate-800 dark:text-slate-200">
-                Keine Artikel mehr ausgewählt.
+                {items.length === 0
+                  ? 'Auf dieser Wunschliste sind aktuell noch keine Produkte gespeichert.'
+                  : 'Keine Artikel mehr ausgewählt.'}
               </p>
-              <button
-                type="button"
-                onClick={() => setExcludedIds([])}
-                className="px-4 py-2 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-sm font-medium"
-              >
-                Wunschliste wieder einblenden
-              </button>
+              {items.length > 0 ? (
+                <button
+                  type="button"
+                  onClick={() => setExcludedIds([])}
+                  className="px-4 py-2 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-sm font-medium"
+                >
+                  Wunschliste wieder einblenden
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onBackToWishlist}
+                  className="px-4 py-2 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-sm font-medium"
+                >
+                  Zurück zur Wunschliste
+                </button>
+              )}
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
@@ -668,12 +711,17 @@ export const MomCheckoutView: React.FC<MomCheckoutViewProps> = ({
               transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
               className="w-full max-w-2xl max-h-[92vh] overflow-y-auto liquid-glass rounded-3xl border border-slate-200 dark:border-slate-700 shadow-2xl overflow-hidden"
             >
-              {/* Simulated Browser Popup Chrome */}
+              {/* Simulated Browser Popup Chrome — WunschBote Checkout-Überwacher */}
               <div className="px-5 py-3.5 bg-slate-100/90 dark:bg-slate-800/90 border-b border-slate-200 dark:border-slate-700 flex items-center justify-between gap-3">
-                <div className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-200 min-w-0">
+                <div className="flex items-center gap-2.5 text-xs text-slate-700 dark:text-slate-200 min-w-0">
                   <Lock className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                  <img
+                    src={`https://www.google.com/s2/favicons?domain=${encodeURIComponent(activeShop.shopDomain)}&sz=32`}
+                    alt=""
+                    className="w-4 h-4 rounded-sm shrink-0"
+                  />
                   <span className="font-mono-num truncate">
-                    Shop-Fenster {activeShopIndex + 1} von {shopQueue.length} · https://{activeShop.shopDomain}/warenkorb
+                    Überwacher ({activeShopIndex + 1}/{shopQueue.length}) · https://{activeShop.shopDomain}
                   </span>
                 </div>
                 <button
@@ -690,35 +738,38 @@ export const MomCheckoutView: React.FC<MomCheckoutViewProps> = ({
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div>
                     <p className="text-xs text-rose-800 dark:text-rose-400 font-medium">
-                      Warenkorb bei {activeShop.shopName}
+                      Live-Überwacher · {activeShop.shopName}
                     </p>
                     <h4 className="text-xl font-display font-semibold text-slate-900 dark:text-white">
-                      {activeShop.items.length} {activeShop.items.length === 1 ? 'Artikel' : 'Artikel'} bereit zum Kauf
+                      {activeShop.items.length} {activeShop.items.length === 1 ? 'Artikel' : 'Artikel'} im {activeShop.shopName}-Checkout
                     </h4>
                   </div>
-                  <div className="flex items-center gap-3">
-                    {activeShop.items[0]?.productUrl && (
-                      <a
-                        href={activeShop.items[0].productUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="min-h-[40px] px-3.5 py-2 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
-                      >
-                        Store-Pop-up öffnen <ExternalLink className="w-3.5 h-3.5" />
-                      </a>
-                    )}
-                    <div className="text-right">
-                      <span className="text-xs text-slate-500 dark:text-slate-400 block">Zwischensumme</span>
-                      <span className="text-xl font-semibold font-mono-num text-slate-900 dark:text-white">
-                        {formatMoney(activeShop.subtotal, mainCurrency)}
-                      </span>
-                    </div>
+                  <div className="text-right">
+                    <span className="text-xs text-slate-500 dark:text-slate-400 block">Zwischensumme</span>
+                    <span className="text-xl font-semibold font-mono-num text-slate-900 dark:text-white">
+                      {formatMoney(activeShop.subtotal, mainCurrency)}
+                    </span>
                   </div>
                 </div>
 
-                {returnedFromStore && (
+                {/* Primary Direct Real Website Launch Button (100% reliable in iframe, Safari, Chrome & Homescreen PWA) */}
+                <a
+                  href={getStoreLaunchUrl(activeShop)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="w-full min-h-[48px] px-5 py-3 rounded-2xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-sm font-semibold inline-flex items-center justify-center gap-2 shadow-lg hover:opacity-95 transition-opacity"
+                >
+                  Originale {activeShop.shopName}-Website jetzt im Browser-Pop-up öffnen
+                  <ExternalLink className="w-4 h-4" />
+                </a>
+
+                {returnedFromStore ? (
                   <div className="rounded-2xl bg-emerald-500/15 border border-emerald-500/35 px-4 py-3 text-xs text-emerald-900 dark:text-emerald-200 font-medium">
-                    Willkommen zurück von {activeShop.shopName}! Bestätige unten mit „Zahlung abgeschlossen“, um fortzufahren.
+                    Rückkehr von {activeShop.shopName} erkannt! Falls die Bezahlung abgeschlossen ist, bestätige unten, damit {activeShopIndex + 1 < shopQueue.length ? `${shopQueue[activeShopIndex + 1].shopName} als Nächstes öffnet` : 'die Animation startet'}.
+                  </div>
+                ) : (
+                  <div className="rounded-2xl bg-amber-500/10 border border-amber-500/30 px-4 py-3 text-xs text-amber-900 dark:text-amber-200">
+                    Überwacher aktiv: Schließe deinen Kauf auf der geöffneten {activeShop.shopName}-Seite ab und kehre danach hierher zurück.
                   </div>
                 )}
 
@@ -761,7 +812,7 @@ export const MomCheckoutView: React.FC<MomCheckoutViewProps> = ({
                 </div>
 
                 {/* One-click Copy Delivery Address for pasting into Shop Checkout */}
-                <div className="rounded-2xl bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="rounded-2xl bg-slate-50/80 dark:bg-slate-900/70 border border-slate-200/80 dark:border-slate-800 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div className="text-xs text-slate-700 dark:text-slate-300">
                     <span className="font-semibold block">Lieferadresse für {activeShop.shopName}:</span>
                     <span>
@@ -771,7 +822,7 @@ export const MomCheckoutView: React.FC<MomCheckoutViewProps> = ({
                   <button
                     type="button"
                     onClick={() => void handleCopyDeliveryAddress()}
-                    className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                    className="liquid-glass-card px-3 py-2 rounded-xl text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
                   >
                     <Copy className="w-3.5 h-3.5" />
                     {copiedAddress ? 'Kopiert!' : 'Adresse kopieren'}
@@ -779,10 +830,10 @@ export const MomCheckoutView: React.FC<MomCheckoutViewProps> = ({
                 </div>
 
                 {/* Optional Real Tracking Number Entry from Confirmation */}
-                <div className="rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-3">
+                <div className="rounded-2xl border border-slate-200/80 dark:border-slate-800 p-4 space-y-3">
                   <div className="flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300">
                     <Truck className="w-4 h-4 text-rose-700 dark:text-rose-400" />
-                    <span>Sendungsnummer (falls bereits in der Bestellbestätigung angezeigt — sonst später per E-Mail importierbar)</span>
+                    <span>Sendungsnummer (falls bereits angezeigt — sonst später per E-Mail importierbar)</span>
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                     <select
@@ -793,7 +844,7 @@ export const MomCheckoutView: React.FC<MomCheckoutViewProps> = ({
                           prev.map((g, idx) => (idx === activeShopIndex ? { ...g, carrier: val } : g))
                         );
                       }}
-                      className="min-h-[42px] px-3 py-2 rounded-xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-white"
+                      className="liquid-glass-input min-h-[42px] px-3 py-2 rounded-xl text-xs text-slate-900 dark:text-white"
                     >
                       {CARRIER_OPTIONS.map((c) => (
                         <option key={c} value={c}>
@@ -811,25 +862,36 @@ export const MomCheckoutView: React.FC<MomCheckoutViewProps> = ({
                         );
                       }}
                       placeholder="Sendungsnummer (optional)"
-                      className="sm:col-span-2 min-h-[42px] px-3.5 py-2 rounded-xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs font-mono-num text-slate-900 dark:text-white"
+                      className="liquid-glass-input sm:col-span-2 min-h-[42px] px-3.5 py-2 rounded-xl text-xs font-mono-num text-slate-900 dark:text-white"
                     />
                   </div>
                 </div>
 
                 <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-2">
                   <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                    Hinweis: Aus Sicherheitsgründen erfolgt die Zahlung direkt im jeweiligen Shop-Tab; nach Abschluss schließt sich dieses Fenster automatisch.
+                    Aus Sicherheitsgründen bezahlst du direkt im Original-Shop. Nach Abschluss geht es sofort weiter.
                   </p>
-                  <button
-                    type="button"
-                    onClick={() => void handleCompleteShopPopup()}
-                    className="w-full sm:w-auto min-h-[46px] px-6 py-2.5 rounded-xl bg-rose-800 hover:bg-rose-900 text-white text-sm font-medium inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0"
-                  >
-                    <CheckCircle2 className="w-4 h-4" />
-                    {activeShopIndex + 1 < shopQueue.length
-                      ? `Zahlung abgeschlossen → Weiter zu ${shopQueue[activeShopIndex + 1].shopName}`
-                      : 'Zahlung abgeschlossen & Geschenk verpacken'}
-                  </button>
+                  {activeShopIndex + 1 < shopQueue.length ? (
+                    <a
+                      href={getStoreLaunchUrl(shopQueue[activeShopIndex + 1])}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={() => handleAdvanceToNextShop()}
+                      className="w-full sm:w-auto min-h-[46px] px-6 py-2.5 rounded-xl bg-rose-800 hover:bg-rose-900 text-white text-sm font-medium inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0"
+                    >
+                      <CheckCircle2 className="w-4 h-4" />
+                      Bezahlt → {shopQueue[activeShopIndex + 1].shopName} öffnen
+                    </a>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => void handleCompleteShopPopup()}
+                      className="w-full sm:w-auto min-h-[46px] px-6 py-2.5 rounded-xl bg-rose-800 hover:bg-rose-900 text-white text-sm font-medium inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0"
+                    >
+                      <CheckCircle2 className="w-4 h-4" />
+                      Zahlung abgeschlossen &amp; Geschenk absenden
+                    </button>
+                  )}
                 </div>
               </div>
             </motion.div>

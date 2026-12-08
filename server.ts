@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import express from 'express';
 import dns from 'node:dns/promises';
+import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -215,6 +216,7 @@ async function createApp() {
               price: parsePriceNumber(firstVariant?.price),
               currency: 'EUR',
               imageUrl: typeof firstImage === 'string' ? firstImage.slice(0, 950) : '',
+              variantId: firstVariant?.id ? String(firstVariant.id) : undefined,
             });
           }
         }
@@ -780,6 +782,86 @@ async function createApp() {
     res.setHeader('Content-Type', 'text/calendar; charset=utf-8');
     res.setHeader('Content-Disposition', 'attachment; filename="wunschbote-lieferpass.ics"');
     res.send(ics);
+  });
+
+  // 6. Server-backed Shareable Wishlist Store (works across devices without requiring Mom to sign in first)
+  const dataDir = path.resolve(__dirname, '.data');
+  const sharedStoreFile = path.join(dataDir, 'shared-wishlists.json');
+
+  interface StoredSharedPayload {
+    wishlist: Record<string, unknown>;
+    items: Record<string, unknown>[];
+    updatedAt: string;
+  }
+
+  function readSharedStore(): Record<string, StoredSharedPayload> {
+    try {
+      if (!fs.existsSync(sharedStoreFile)) return {};
+      const raw = fs.readFileSync(sharedStoreFile, 'utf-8');
+      return JSON.parse(raw) as Record<string, StoredSharedPayload>;
+    } catch {
+      return {};
+    }
+  }
+
+  function writeSharedStore(store: Record<string, StoredSharedPayload>): void {
+    try {
+      if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
+      fs.writeFileSync(sharedStoreFile, JSON.stringify(store, null, 2), 'utf-8');
+    } catch {
+      // ignore disk write issues
+    }
+  }
+
+  app.post('/api/share-wishlist', (req, res) => {
+    const wishlistObj = req.body?.wishlist;
+    const itemsArr = Array.isArray(req.body?.items) ? req.body.items : [];
+    if (!wishlistObj || typeof wishlistObj.id !== 'string' || !wishlistObj.id.trim()) {
+      return res.status(400).json({ error: 'Wunschlisten-ID fehlt.' });
+    }
+    const id = wishlistObj.id.trim().slice(0, 128);
+    const store = readSharedStore();
+    const existing = store[id];
+    const preservedPurchase = Boolean(existing?.wishlist?.hasPurchaseActivity) || Boolean(wishlistObj.hasPurchaseActivity);
+
+    store[id] = {
+      wishlist: {
+        ...wishlistObj,
+        hasPurchaseActivity: preservedPurchase,
+        lastPurchaseAt: existing?.wishlist?.lastPurchaseAt || wishlistObj.lastPurchaseAt,
+      },
+      items: itemsArr.slice(0, 100),
+      updatedAt: new Date().toISOString(),
+    };
+    writeSharedStore(store);
+    return res.json({ ok: true, id, hasPurchaseActivity: preservedPurchase });
+  });
+
+  app.get('/api/share-wishlist/:id', (req, res) => {
+    const id = String(req.params.id || '').trim();
+    const store = readSharedStore();
+    const entry = store[id];
+    if (!entry) {
+      return res.status(404).json({ error: 'Geteilte Wunschliste nicht gefunden.' });
+    }
+    return res.json(entry);
+  });
+
+  app.post('/api/share-wishlist/:id/purchase', (req, res) => {
+    const id = String(req.params.id || '').trim();
+    const store = readSharedStore();
+    const now = new Date().toISOString();
+    if (store[id]) {
+      store[id].wishlist = {
+        ...store[id].wishlist,
+        hasPurchaseActivity: true,
+        lastPurchaseAt: now,
+        updatedAt: now,
+      };
+      store[id].updatedAt = now;
+      writeSharedStore(store);
+    }
+    return res.json({ ok: true, hasPurchaseActivity: true, lastPurchaseAt: now });
   });
 
   if (process.env.NODE_ENV !== 'production') {

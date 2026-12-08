@@ -194,6 +194,78 @@ export default function App() {
     writeLocalJson(LS_KEYS.shipments, shipments);
   }, [shipments]);
 
+  const syncShareWishlist = useCallback(async (wl: Wishlist, currentItems: WishlistItem[]) => {
+    if (roleParam === 'mom' && sharedListIdParam) return;
+    try {
+      const res = await fetch('/api/share-wishlist', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ wishlist: wl, items: currentItems }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.hasPurchaseActivity && !wl.hasPurchaseActivity) {
+          setWishlist((prev) => ({ ...prev, hasPurchaseActivity: true }));
+        }
+      }
+    } catch {
+      // ignore offline share sync
+    }
+  }, [roleParam, sharedListIdParam]);
+
+  // Automatically sync child's wishlist & items to the server share endpoint so ?list=<id>&role=mom always works
+  useEffect(() => {
+    if (roleParam === 'mom' && sharedListIdParam) return;
+    if (items.length === 0) return;
+    void syncShareWishlist(wishlist, items);
+  }, [wishlist, items, roleParam, sharedListIdParam, syncShareWishlist]);
+
+  // Immediately load shared wishlist from server whenever ?list=<id> is in URL (no login required!)
+  useEffect(() => {
+    if (!sharedListIdParam) return;
+    let cancelled = false;
+    void fetch(`/api/share-wishlist/${encodeURIComponent(sharedListIdParam)}`)
+      .then(async (res) => {
+        if (!res.ok) return null;
+        return (await res.json()) as { wishlist?: Wishlist; items?: WishlistItem[] };
+      })
+      .then((data) => {
+        if (cancelled || !data) return;
+        if (data.wishlist) {
+          setWishlist(data.wishlist);
+        }
+        if (Array.isArray(data.items)) {
+          setItems(data.items);
+        }
+        setSharedListNotice(null);
+      })
+      .catch(() => {
+        // fallback handled by Firestore if signed in
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [sharedListIdParam]);
+
+  // Poll opaque purchase activity on child's wishlist view so Mom's secret purchase banner appears
+  useEffect(() => {
+    if (view !== 'wishlist' || !wishlist.id) return;
+    void fetch(`/api/share-wishlist/${encodeURIComponent(wishlist.id)}`)
+      .then(async (res) => (res.ok ? res.json() : null))
+      .then((data: { wishlist?: Wishlist } | null) => {
+        if (data?.wishlist?.hasPurchaseActivity && !wishlist.hasPurchaseActivity) {
+          setWishlist((prev) => ({
+            ...prev,
+            hasPurchaseActivity: true,
+            lastPurchaseAt: data.wishlist?.lastPurchaseAt || prev.lastPurchaseAt,
+          }));
+        }
+      })
+      .catch(() => {
+        // ignore offline
+      });
+  }, [view, wishlist.id, wishlist.hasPurchaseActivity]);
+
   // Load Firestore data for authenticated user (or shared list)
   const loadFirestoreState = useCallback(
     async (currentUser: User) => {
@@ -379,12 +451,10 @@ export default function App() {
       setGmailToken(token);
       if (authUser) {
         void loadFirestoreState(authUser);
-      } else if (sharedListIdParam) {
-        setSharedListNotice('Bitte melde dich mit Google an, um diese geteilte Wunschliste sicher zu laden.');
       }
     });
     return () => unsub();
-  }, [loadFirestoreState, sharedListIdParam]);
+  }, [loadFirestoreState]);
 
   const handleGoogleSignIn = async (): Promise<string | null> => {
     setAuthLoading(true);
@@ -605,6 +675,14 @@ export default function App() {
       lastPurchaseAt: now,
       updatedAt: now,
     }));
+
+    try {
+      await fetch(`/api/share-wishlist/${encodeURIComponent(wishlist.id)}/purchase`, {
+        method: 'POST',
+      });
+    } catch {
+      // ignore offline
+    }
 
     if (user && user.emailVerified) {
       try {
@@ -1049,6 +1127,7 @@ export default function App() {
               onRemoveItem={handleRemoveItem}
               onOpenMomView={() => setView('mom')}
               onUpdateTitle={handleUpdateTitle}
+              onEnsureShared={() => syncShareWishlist(wishlist, items)}
             />
           )}
 

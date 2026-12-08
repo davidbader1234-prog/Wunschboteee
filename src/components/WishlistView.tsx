@@ -25,6 +25,7 @@ interface WishlistViewProps {
   onRemoveItem: (itemId: string) => Promise<void>;
   onOpenMomView: () => void;
   onUpdateTitle: (title: string) => Promise<void>;
+  onEnsureShared?: () => Promise<void>;
 }
 
 export const WishlistView: React.FC<WishlistViewProps> = ({
@@ -35,6 +36,7 @@ export const WishlistView: React.FC<WishlistViewProps> = ({
   onRemoveItem,
   onOpenMomView,
   onUpdateTitle,
+  onEnsureShared,
 }) => {
   const [showAddModal, setShowAddModal] = useState(false);
   const [showShareModal, setShowShareModal] = useState(false);
@@ -54,10 +56,27 @@ export const WishlistView: React.FC<WishlistViewProps> = ({
 
   useEffect(() => {
     if (!showShareModal || !shareUrl) return;
+    if (onEnsureShared) {
+      void onEnsureShared();
+    }
     QRCode.toDataURL(shareUrl, { width: 220, margin: 2 })
       .then(setQrDataUrl)
       .catch(() => setQrDataUrl(''));
-  }, [showShareModal, shareUrl]);
+  }, [showShareModal, shareUrl, onEnsureShared]);
+
+  const handleNativeShare = async () => {
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        await navigator.share({
+          title: wishlist.title,
+          text: `Schau dir meine Wunschliste „${wishlist.title}“ an:`,
+          url: shareUrl,
+        });
+      } catch {
+        // user canceled share sheet
+      }
+    }
+  };
 
   const handleCopyShare = async () => {
     try {
@@ -405,6 +424,17 @@ export const WishlistView: React.FC<WishlistViewProps> = ({
                 </button>
               </div>
 
+              {typeof navigator !== 'undefined' && typeof navigator.share === 'function' && (
+                <button
+                  type="button"
+                  onClick={() => void handleNativeShare()}
+                  className="w-full min-h-[44px] rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-sm font-medium inline-flex items-center justify-center gap-2"
+                >
+                  <Share2 className="w-4 h-4" />
+                  Per WhatsApp / Nachrichten teilen
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => {
@@ -413,7 +443,7 @@ export const WishlistView: React.FC<WishlistViewProps> = ({
                 }}
                 className="w-full min-h-[44px] rounded-xl bg-rose-800 hover:bg-rose-900 text-white text-sm font-medium transition-colors"
               >
-                Mutter-Ansicht hier testen
+                Mutter-Ansicht hier öffnen
               </button>
             </motion.div>
           </div>
