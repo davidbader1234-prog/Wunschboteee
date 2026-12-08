@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
 import { motion } from 'motion/react';
-import { ArrowRight, ExternalLink, Link2, Loader2, Package, Plus, Sparkles } from 'lucide-react';
+import { ArrowRight, ClipboardPaste, ExternalLink, Globe, Link2, Loader2, Package, Plus, Sparkles } from 'lucide-react';
 import type { WishlistItem } from '../types';
+import { InAppShopBrowser } from './InAppShopBrowser';
 
 interface ScrapedPreview {
   productUrl: string;
@@ -35,6 +36,7 @@ export const LinkScraperStage: React.FC<LinkScraperStageProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [preview, setPreview] = useState<ScrapedPreview | null>(null);
   const [imgFailed, setImgFailed] = useState(false);
+  const [showInAppBrowser, setShowInAppBrowser] = useState(false);
 
   const extractFirstUrl = (raw: string): string => {
     const trimmed = raw.trim();
@@ -265,6 +267,41 @@ export const LinkScraperStage: React.FC<LinkScraperStageProps> = ({
               </button>
             </div>
 
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      const clip = await navigator.clipboard.readText();
+                      if (clip) {
+                        setUrlInput(clip);
+                        void handleScrape(clip);
+                      }
+                    } catch {
+                      setErrorMsg('Bitte füge den Link direkt oben ins Eingabefeld ein.');
+                    }
+                  }}
+                  className="liquid-glass-card px-3 py-1.5 rounded-xl text-xs font-medium text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 hover:opacity-90"
+                >
+                  <ClipboardPaste className="w-3.5 h-3.5" />
+                  Aus Zwischenablage
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setShowInAppBrowser(true)}
+                  className="liquid-glass-card px-3 py-1.5 rounded-xl text-xs font-medium text-rose-800 dark:text-rose-300 inline-flex items-center gap-1.5 hover:opacity-90"
+                >
+                  <Globe className="w-3.5 h-3.5" />
+                  In-App Browser öffnen
+                </button>
+              </div>
+              <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                Tipp: Als Homescreen-App kannst du Artikel direkt per „Teilen“ senden.
+              </span>
+            </div>
+
             {errorMsg && (
               <p className="text-xs text-rose-700 dark:text-rose-400 font-medium" role="alert">
                 {errorMsg}
@@ -414,14 +451,34 @@ export const LinkScraperStage: React.FC<LinkScraperStageProps> = ({
 
       {!compactModal && (
         <div className="lg:col-span-5 flex flex-col">
-          <div className="relative flex-1 min-h-[280px] rounded-3xl overflow-hidden border border-slate-200/80 dark:border-slate-800 shadow-sm">
-            <img
-              src="/src/assets/images/hero_gift_atelier_1796731117044.jpg"
-              alt="Kuratiertes Geschenk-Atelier"
-              className="w-full h-full object-cover"
+          <div className="relative flex-1 min-h-[300px] rounded-3xl overflow-hidden border border-white/25 dark:border-slate-700/80 shadow-xl bg-gradient-to-br from-[#2a0a18] via-[#13172b] to-[#080d1a] p-6 flex flex-col justify-between text-white">
+            {/* Animated Ambient Liquid Light Blobs */}
+            <motion.div
+              animate={{ scale: [1, 1.18, 1], x: [0, 18, 0], y: [0, -12, 0] }}
+              transition={{ duration: 7, repeat: Infinity, ease: 'easeInOut' }}
+              className="pointer-events-none absolute -top-12 -right-12 w-56 h-56 rounded-full bg-rose-600/35 blur-3xl"
             />
-            <div className="absolute inset-0 bg-gradient-to-t from-slate-950/80 via-slate-950/25 to-transparent flex flex-col justify-end p-6 text-white">
-              <div className="flex items-center gap-2 text-xs text-amber-200 mb-1.5">
+            <motion.div
+              animate={{ scale: [1, 1.15, 1], x: [0, -14, 0], y: [0, 14, 0] }}
+              transition={{ duration: 8.5, repeat: Infinity, ease: 'easeInOut' }}
+              className="pointer-events-none absolute -bottom-12 -left-12 w-56 h-56 rounded-full bg-amber-400/25 blur-3xl"
+            />
+
+            {/* Animated Floating Gift Cube Centerpiece */}
+            <div className="relative flex-1 flex items-center justify-center py-6">
+              <motion.div
+                animate={{ y: [0, -10, 0], rotate: [-2.5, 2.5, -2.5] }}
+                transition={{ duration: 4.2, repeat: Infinity, ease: 'easeInOut' }}
+                className="relative w-32 h-32 rounded-3xl bg-gradient-to-br from-rose-600 to-rose-900 border-2 border-amber-300/80 shadow-[0_20px_50px_rgba(225,29,72,0.45)] flex items-center justify-center"
+              >
+                <div className="absolute inset-y-0 w-4 bg-gradient-to-b from-amber-200 to-amber-500" />
+                <div className="absolute inset-x-0 h-4 bg-gradient-to-r from-amber-200 to-amber-500" />
+                <Sparkles className="relative z-10 w-8 h-8 text-amber-100 drop-shadow" />
+              </motion.div>
+            </div>
+
+            <div className="relative z-10 space-y-1.5">
+              <div className="flex items-center gap-2 text-xs text-amber-200">
                 <Sparkles className="w-3.5 h-3.5" />
                 <span>Geheimnis-Schutz inklusive</span>
               </div>
@@ -431,6 +488,16 @@ export const LinkScraperStage: React.FC<LinkScraperStageProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {showInAppBrowser && (
+        <InAppShopBrowser
+          initialUrl={urlInput.trim() ? extractFirstUrl(urlInput) : 'https://www.amazon.de'}
+          onSaveProduct={onAddItem}
+          onClose={() => setShowInAppBrowser(false)}
+          onSavedDone={onGoToWishlist}
+          itemCount={itemCount}
+        />
       )}
     </div>
   );

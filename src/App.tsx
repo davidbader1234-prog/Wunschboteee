@@ -46,6 +46,7 @@ import {
 } from './lib/firebase';
 import {
   getStoredNotifications,
+  requestPushPermission,
   saveStoredNotifications,
   triggerLockscreenNotification,
 } from './lib/notifications';
@@ -112,8 +113,11 @@ function writeLocalJson<T>(key: string, value: T): void {
 export default function App() {
   const initialParams =
     typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : new URLSearchParams();
-  const sharedListIdParam = initialParams.get('list');
-  const roleParam = initialParams.get('role');
+  const mutterPathMatch =
+    typeof window !== 'undefined' ? window.location.pathname.match(/^\/mutter\/([^/?#]+)/) : null;
+  const sharedListIdParam =
+    initialParams.get('list') || (mutterPathMatch ? decodeURIComponent(mutterPathMatch[1]) : null);
+  const roleParam = initialParams.get('role') || (mutterPathMatch ? 'mom' : null);
 
   const [view, setView] = useState<AppView>(() => {
     if (roleParam === 'mom' && sharedListIdParam) return 'mom';
@@ -150,6 +154,9 @@ export default function App() {
     getStoredNotifications()
   );
   const [showNotifDrawer, setShowNotifDrawer] = useState(false);
+  const [liveToast, setLiveToast] = useState<NotificationItem | null>(null);
+  const [shareImporting, setShareImporting] = useState(false);
+  const handledShareRef = React.useRef(false);
 
   const [cinemaOrderPayload, setCinemaOrderPayload] = useState<{
     items: WishlistItem[];
@@ -175,6 +182,23 @@ export default function App() {
     const handler = () => setGmpQuotaExceeded(true);
     window.addEventListener('gmp-quota-exceeded', handler);
     return () => window.removeEventListener('gmp-quota-exceeded', handler);
+  }, []);
+
+  // Listen to real-time lockscreen notification events (with chime sound)
+  useEffect(() => {
+    let dismissTimer = 0;
+    const onLiveNotif = (ev: Event) => {
+      const detail = (ev as CustomEvent<NotificationItem>).detail;
+      if (!detail) return;
+      setLiveToast(detail);
+      if (dismissTimer) window.clearTimeout(dismissTimer);
+      dismissTimer = window.setTimeout(() => setLiveToast(null), 5500);
+    };
+    window.addEventListener('wb-live-notification', onLiveNotif);
+    return () => {
+      window.removeEventListener('wb-live-notification', onLiveNotif);
+      if (dismissTimer) window.clearTimeout(dismissTimer);
+    };
   }, []);
 
   // Persist local offline cache whenever state updates
@@ -246,6 +270,100 @@ export default function App() {
       cancelled = true;
     };
   }, [sharedListIdParam]);
+
+  // Handle PWA Share Target (?url= / ?text= / ?add=) so products shared directly to WunschBote land in the wishlist
+  useEffect(() => {
+    if (handledShareRef.current) return;
+    if (roleParam === 'mom') return;
+    const params = new URLSearchParams(window.location.search);
+    const rawCandidate =
+      params.get('url') || params.get('add') || params.get('text') || '';
+    const match = rawCandidate.match(/https?:\/\/[^\s"'<>]+/i);
+    if (!match) return;
+
+    handledShareRef.current = true;
+    const targetUrl = match[0];
+    setShareImporting(true);
+
+    // Strip share query params cleanly so refreshing doesn't re-add
+    try {
+      const cleanUrl = window.location.pathname;
+      window.history.replaceState({}, '', cleanUrl);
+    } catch {
+      // ignore
+    }
+
+    void fetch('/api/scrape-product', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: targetUrl }),
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then(async (scraped) => {
+        const domain = (() => {
+          try {
+            return new URL(targetUrl).hostname.replace(/^www\./i, '');
+          } catch {
+            return 'shop.de';
+          }
+        })();
+        const title =
+          (typeof scraped?.title === 'string' && scraped.title.trim()) ||
+          `Produkt von ${domain}`;
+        const price =
+          typeof scraped?.price === 'number' && !Number.isNaN(scraped.price)
+            ? scraped.price
+            : 0;
+        const currency =
+          typeof scraped?.currency === 'string' && scraped.currency
+            ? scraped.currency
+            : 'EUR';
+        const imageUrl =
+          typeof scraped?.imageUrl === 'string' ? scraped.imageUrl : '';
+        const storeName =
+          typeof scraped?.storeName === 'string' && scraped.storeName
+            ? scraped.storeName
+            : domain;
+        const storeDomain =
+          typeof scraped?.storeDomain === 'string' && scraped.storeDomain
+            ? scraped.storeDomain
+            : domain;
+
+        const now = new Date().toISOString();
+        const newRecord: WishlistItem = {
+          id: createSafeId('item'),
+          wishlistId: wishlist.id,
+          ownerId: user?.uid || wishlist.ownerId,
+          title: title.slice(0, 200),
+          price,
+          currency,
+          imageUrl: imageUrl.slice(0, 1000),
+          productUrl: (scraped?.productUrl || targetUrl).slice(0, 1000),
+          storeName: storeName.slice(0, 80),
+          storeDomain: storeDomain.slice(0, 100),
+          isTopWish: items.length === 0,
+          quantity: 1,
+          variantId: scraped?.variantId,
+          createdAt: now,
+          updatedAt: now,
+        };
+
+        setItems((prev) => [...prev, newRecord]);
+        setView('wishlist');
+
+        const notif = await triggerLockscreenNotification(
+          'Produkt zur Wunschliste hinzugefügt',
+          `${newRecord.title} (${newRecord.storeName})`
+        );
+        setNotifications((prev) => [notif, ...prev].slice(0, 40));
+      })
+      .catch(() => {
+        // ignore failed auto-import
+      })
+      .finally(() => {
+        setShareImporting(false);
+      });
+  }, [roleParam, wishlist.id, wishlist.ownerId, user?.uid, items.length]);
 
   // Poll opaque purchase activity on child's wishlist view so Mom's secret purchase banner appears
   useEffect(() => {
@@ -1059,6 +1177,19 @@ export default function App() {
                         )}
                         <button
                           type="button"
+                          onClick={async () => {
+                            await requestPushPermission();
+                            await handleNotify(
+                              'WunschBote Live-Mitteilung',
+                              'Echtzeit-Benachrichtigungen & Benachrichtigungston sind aktiv.'
+                            );
+                          }}
+                          className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400 hover:underline"
+                        >
+                          Ton testen
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => setShowNotifDrawer(false)}
                           className="p-1 text-slate-400 hover:text-slate-900 dark:hover:text-white"
                         >
@@ -1181,7 +1312,51 @@ export default function App() {
 
         <OfflineIndicator />
 
-        {/* 10-Scene Christmas Delivery Theater Modal */}
+        {/* Live Share-Import Indicator */}
+        {shareImporting && (
+          <div className="fixed top-20 left-1/2 -translate-x-1/2 z-50 liquid-glass rounded-full px-5 py-2.5 text-xs font-medium text-slate-900 dark:text-white shadow-xl border border-white/40 dark:border-slate-700">
+            Geteilter Artikel wird aus dem Web geladen…
+          </div>
+        )}
+
+        {/* Lockscreen-Style Floating Real-Time Notification Toast */}
+        {liveToast && (
+          <div className="fixed top-4 left-1/2 -translate-x-1/2 z-[60] w-[92vw] max-w-md liquid-glass rounded-2xl p-3.5 shadow-2xl border border-white/50 dark:border-slate-700/80 flex items-start gap-3">
+            <div className="w-9 h-9 rounded-xl bg-rose-800 text-white flex items-center justify-center shrink-0">
+              <Bell className="w-4 h-4" />
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setLiveToast(null);
+                setView('tracking');
+              }}
+              className="flex-1 text-left min-w-0"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-semibold text-slate-900 dark:text-white truncate">
+                  {liveToast.title}
+                </p>
+                <span className="text-[10px] text-slate-500 dark:text-slate-400 shrink-0">
+                  Jetzt
+                </span>
+              </div>
+              <p className="text-xs text-slate-700 dark:text-slate-300 line-clamp-2 mt-0.5">
+                {liveToast.body}
+              </p>
+            </button>
+            <button
+              type="button"
+              onClick={() => setLiveToast(null)}
+              aria-label="Mitteilung ausblenden"
+              className="p-1 text-slate-400 hover:text-slate-900 dark:hover:text-white shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
+        {/* 100% Self-Animated Christmas Delivery Theater Modal */}
         {cinemaOrderPayload && (
           <DeliveryCinemaAnimation
             items={cinemaOrderPayload.items}

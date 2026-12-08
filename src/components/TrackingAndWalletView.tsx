@@ -1,5 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Map as GoogleMap, AdvancedMarker, Pin, useMap, useMapsLibrary } from '@vis.gl/react-google-maps';
+import {
+  APILoadingStatus,
+  AdvancedMarker,
+  Map as GoogleMap,
+  Pin,
+  useApiLoadingStatus,
+  useMap,
+  useMapsLibrary,
+} from '@vis.gl/react-google-maps';
 import QRCode from 'qrcode';
 import {
   Archive,
@@ -46,6 +54,33 @@ const CARRIERS = [
 
 type ComputeRoutesPromise = ReturnType<typeof google.maps.routes.Route.computeRoutes>;
 
+const MapCameraUpdater: React.FC<{
+  origin: google.maps.LatLngLiteral;
+  destination: google.maps.LatLngLiteral;
+}> = ({ origin, destination }) => {
+  const map = useMap();
+  const oLat = origin.lat;
+  const oLng = origin.lng;
+  const dLat = destination.lat;
+  const dLng = destination.lng;
+
+  useEffect(() => {
+    if (!map) return;
+    const sameSpot = Math.hypot(oLat - dLat, oLng - dLng) < 0.002;
+    if (sameSpot) {
+      map.panTo({ lat: dLat, lng: dLng });
+      map.setZoom(11);
+    } else if (typeof google !== 'undefined' && google.maps?.LatLngBounds) {
+      const bounds = new google.maps.LatLngBounds();
+      bounds.extend({ lat: oLat, lng: oLng });
+      bounds.extend({ lat: dLat, lng: dLng });
+      map.fitBounds(bounds, 56);
+    }
+  }, [map, oLat, oLng, dLat, dLng]);
+
+  return null;
+};
+
 const LiveRouteLine: React.FC<{
   origin: google.maps.LatLngLiteral;
   destination: google.maps.LatLngLiteral;
@@ -62,7 +97,7 @@ const LiveRouteLine: React.FC<{
   const dLng = destination.lng;
 
   useEffect(() => {
-    if (!routesLib || !map) {
+    if (!routesLib || !map || Math.hypot(oLat - dLat, oLng - dLng) < 0.002) {
       polylinesRef.current.forEach((p) => p.setMap(null));
       return;
     }
@@ -151,6 +186,7 @@ export const TrackingAndWalletView: React.FC<TrackingAndWalletViewProps> = ({
   onToggleArchiveShipment,
   onNotify,
 }) => {
+  const apiLoadingStatus = useApiLoadingStatus();
   const [tab, setTab] = useState<'active' | 'archived'>('active');
   const [selectedShipmentId, setSelectedShipmentId] = useState<string | null>(null);
   const [loadingLookupId, setLoadingLookupId] = useState<string | null>(null);
@@ -764,24 +800,47 @@ export const TrackingAndWalletView: React.FC<TrackingAndWalletViewProps> = ({
 
           {/* Right: Google Maps Live Map + Checkpoints */}
           <div className="lg:col-span-7 space-y-4">
-            <div className="rounded-3xl overflow-hidden border border-slate-200 dark:border-slate-800 shadow-sm h-[360px] lg:h-[430px] relative">
-              <GoogleMap
-                mapId="DEMO_MAP_ID"
-                defaultCenter={destinationPoint}
-                defaultZoom={6}
-                gestureHandling="greedy"
-                disableDefaultUI={false}
-                internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
-                style={{ width: '100%', height: '100%' }}
-              >
-                <AdvancedMarker position={shipmentPoint} title="Aktueller Paketstandort">
-                  <Pin background="#9F1239" borderColor="#FFF" glyphColor="#FFF" />
-                </AdvancedMarker>
-                <AdvancedMarker position={destinationPoint} title="Lieferadresse">
-                  <Pin background="#0F172A" borderColor="#FFF" glyphColor="#FDE68A" />
-                </AdvancedMarker>
-                <LiveRouteLine origin={shipmentPoint} destination={destinationPoint} />
-              </GoogleMap>
+            <div className="rounded-3xl overflow-hidden border border-slate-200 dark:border-slate-800 shadow-sm h-[360px] lg:h-[430px] relative bg-slate-100 dark:bg-slate-900">
+              {apiLoadingStatus === APILoadingStatus.FAILED ||
+              apiLoadingStatus === APILoadingStatus.AUTH_FAILURE ? (
+                <div className="w-full h-full flex flex-col items-center justify-center p-6 text-center space-y-3">
+                  <MapPin className="w-9 h-9 text-rose-700 dark:text-rose-400" />
+                  <p className="text-sm font-semibold text-slate-900 dark:text-white">
+                    Google Maps Live-Karte vorübergehend nicht geladen
+                  </p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 max-w-sm">
+                    Aktuelle Route: {selectedShipment?.lastLocation || 'Versandzentrum'} →{' '}
+                    {selectedOrder ? `${selectedOrder.postalCode} ${selectedOrder.city}` : 'Lieferadresse'}
+                  </p>
+                  <a
+                    href={`https://www.google.com/maps/dir/?api=1&origin=${shipmentPoint.lat},${shipmentPoint.lng}&destination=${destinationPoint.lat},${destinationPoint.lng}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="min-h-[40px] px-4 py-2 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-xs font-medium inline-flex items-center gap-1.5"
+                  >
+                    In Google Maps öffnen <ExternalLink className="w-3.5 h-3.5" />
+                  </a>
+                </div>
+              ) : (
+                <GoogleMap
+                  mapId="DEMO_MAP_ID"
+                  defaultCenter={destinationPoint}
+                  defaultZoom={6}
+                  gestureHandling="greedy"
+                  disableDefaultUI={false}
+                  internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
+                  style={{ width: '100%', height: '100%' }}
+                >
+                  <MapCameraUpdater origin={shipmentPoint} destination={destinationPoint} />
+                  <AdvancedMarker position={shipmentPoint} title="Aktueller Paketstandort">
+                    <Pin background="#9F1239" borderColor="#FFF" glyphColor="#FFF" />
+                  </AdvancedMarker>
+                  <AdvancedMarker position={destinationPoint} title="Lieferadresse">
+                    <Pin background="#0F172A" borderColor="#FFF" glyphColor="#FDE68A" />
+                  </AdvancedMarker>
+                  <LiveRouteLine origin={shipmentPoint} destination={destinationPoint} />
+                </GoogleMap>
+              )}
             </div>
 
             {selectedShipment && (

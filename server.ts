@@ -187,6 +187,27 @@ async function createApp() {
       });
     }
 
+    // Resolve shortlinks (amzn.eu, amzn.to, bit.ly, pin.it, etc.) cleanly via safe HEAD/GET
+    const shortDomains = ['amzn.eu', 'amzn.to', 'a.co', 'bit.ly', 't.co', 'pin.it', 'tinyurl.com'];
+    if (shortDomains.some((d) => parsedUrl.hostname.toLowerCase().includes(d))) {
+      try {
+        const redirRes = await fetch(parsedUrl.toString(), {
+          method: 'GET',
+          redirect: 'follow',
+          signal: AbortSignal.timeout(4500),
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1',
+          },
+        });
+        if (redirRes.url) {
+          parsedUrl = await assertSafeExternalUrl(redirRes.url);
+        }
+      } catch {
+        // keep original URL
+      }
+    }
+
     const storeDomain = parsedUrl.hostname.replace(/^www\./i, '');
     const defaultStoreName = formatStoreName(storeDomain);
     const slugFallbackTitle = titleFromUrlSlug(parsedUrl);
@@ -225,90 +246,73 @@ async function createApp() {
       }
     }
 
-    try {
-      const response = await fetch(parsedUrl.toString(), {
-        method: 'GET',
-        redirect: 'follow',
-        signal: AbortSignal.timeout(6500),
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-          'Accept-Language': 'de-DE,de;q=0.9,en;q=0.8',
-        },
-      });
+    let title = '';
+    let imageUrl = '';
+    let price: number | null = null;
+    let currency = 'EUR';
+    let storeName = defaultStoreName;
+    let finalDomain = storeDomain;
+    let blockedStatus: number | null = null;
 
-      const finalDomain = new URL(response.url || parsedUrl.toString()).hostname.replace(/^www\./i, '');
+    const isGenericStoreTitle = (val: string) => {
+      const low = val.trim().toLowerCase();
+      if (!low || low.length < 3) return true;
+      if (low === finalDomain.toLowerCase() || low === storeDomain.toLowerCase()) return true;
+      return /^(amazon|zalando|ebay|otto|ikea|mediamarkt|saturn|robot|captcha|access denied|attention required|page not found|seite nicht gefunden|404|error|sorry)(\.[a-z.]+)?$/i.test(
+        low
+      );
+    };
 
-      if (!response.ok) {
-        return res.json({
-          partial: true,
-          blocked: true,
-          productUrl: parsedUrl.toString(),
-          storeDomain: finalDomain || storeDomain,
-          storeName: formatStoreName(finalDomain || storeDomain),
-          title: slugFallbackTitle,
-          price: null,
-          currency: 'EUR',
-          imageUrl: '',
-          message: `Die Website (${response.status}) blockiert automatisches Auslesen. Du kannst Name, Preis und Bild direkt ergänzen.`,
-        });
-      }
+    const isPlaceholderImage = (val: string) =>
+      /captcha|shoppingportal\/logo|nav-sprite|transparent-pixel|1x1\./i.test(val);
 
-      const contentType = response.headers.get('content-type') || '';
-      if (!contentType.includes('text/html') && !contentType.includes('application/xhtml')) {
-        return res.json({
-          partial: true,
-          blocked: false,
-          productUrl: parsedUrl.toString(),
-          storeDomain: finalDomain || storeDomain,
-          storeName: formatStoreName(finalDomain || storeDomain),
-          title: slugFallbackTitle,
-          price: null,
-          currency: 'EUR',
-          imageUrl: '',
-          message: 'Der Link verweist nicht auf eine HTML-Produktseite. Bitte Produktdetails kurz ergänzen.',
-        });
-      }
-
-      const html = (await response.text()).slice(0, 1_500_000);
+    const parseHtmlProduct = (html: string, originUrl: URL) => {
       const $ = cheerio.load(html);
-
-      let title =
+      const foundTitle =
+        $('#productTitle').text().trim() ||
         $('meta[property="og:title"]').attr('content')?.trim() ||
         $('meta[name="twitter:title"]').attr('content')?.trim() ||
         $('h1').first().text().trim() ||
         $('title').first().text().trim() ||
         '';
 
-      let imageUrl =
-        $('meta[property="og:image"]').attr('content')?.trim() ||
-        $('meta[property="og:image:secure_url"]').attr('content')?.trim() ||
-        $('meta[property="og:image:url"]').attr('content')?.trim() ||
-        $('meta[name="twitter:image"]').attr('content')?.trim() ||
+      const cleanedTitle = foundTitle.replace(/\s*\|\s*Amazon\.[a-z.]+.*$/i, '').trim();
+      if (!title && cleanedTitle && !isGenericStoreTitle(cleanedTitle)) {
+        title = cleanedTitle;
+      }
+
+      const foundImage =
         $('#landingImage').attr('data-old-hires')?.trim() ||
         $('#landingImage').attr('src')?.trim() ||
+        $('meta[property="og:image:secure_url"]').attr('content')?.trim() ||
+        $('meta[property="og:image"]').attr('content')?.trim() ||
+        $('meta[property="og:image:url"]').attr('content')?.trim() ||
+        $('meta[name="twitter:image"]').attr('content')?.trim() ||
         '';
+      if (!imageUrl && foundImage && !isPlaceholderImage(foundImage)) {
+        imageUrl = foundImage;
+      }
 
-      let price =
+      const foundPrice =
         parsePriceNumber($('meta[property="product:price:amount"]').attr('content')) ??
         parsePriceNumber($('meta[property="og:price:amount"]').attr('content')) ??
         parsePriceNumber($('[itemprop="price"]').attr('content')) ??
         parsePriceNumber($('[itemprop="price"]').first().text()) ??
         parsePriceNumber($('.a-price .a-offscreen').first().text()) ??
         parsePriceNumber($('[data-price]').first().attr('data-price'));
+      if (price === null && foundPrice !== null) {
+        price = foundPrice;
+      }
 
-      let currency =
+      const foundCurr =
         $('meta[property="product:price:currency"]').attr('content')?.trim() ||
         $('meta[property="og:price:currency"]').attr('content')?.trim() ||
-        $('meta[itemprop="priceCurrency"]').attr('content')?.trim() ||
-        'EUR';
+        $('meta[itemprop="priceCurrency"]').attr('content')?.trim();
+      if (foundCurr) currency = foundCurr;
 
-      let storeName =
-        $('meta[property="og:site_name"]').attr('content')?.trim() ||
-        formatStoreName(finalDomain || storeDomain);
+      const foundStore = $('meta[property="og:site_name"]').attr('content')?.trim();
+      if (foundStore) storeName = foundStore;
 
-      // Parse JSON-LD structured Product data
       $('script[type="application/ld+json"]').each((_, el) => {
         try {
           const rawJson = $(el).contents().text();
@@ -339,7 +343,7 @@ async function createApp() {
                   currency = offers.priceCurrency;
                 }
               }
-              if (node.brand && typeof node.brand.name === 'string' && !storeName) {
+              if (node.brand && typeof node.brand.name === 'string' && storeName === defaultStoreName) {
                 storeName = node.brand.name.trim();
               }
             }
@@ -349,96 +353,197 @@ async function createApp() {
         }
       });
 
-      // Fallback Gemini extraction when title or price is missing
-      if ((!title || price === null) && getGeminiClient()) {
-        try {
-          const snippet = [
-            `URL: ${parsedUrl.toString()}`,
-            `Page title: ${$('title').text().trim()}`,
-            `H1: ${$('h1').first().text().trim()}`,
-            `Meta description: ${$('meta[name="description"]').attr('content') || ''}`,
-            `Price hints: ${$('[class*="price"], [id*="price"], [data-testid*="price"]').slice(0, 6).map((_, e) => $(e).text().trim()).get().join(' | ')}`,
-          ]
-            .join('\n')
-            .slice(0, 4000);
-
-          const ai = getGeminiClient()!;
-          const aiRes = await Promise.race([
-            ai.models.generateContent({
-              model: 'gemini-4-hydrogen',
-              contents: `Extract product details from this webpage snippet:\n${snippet}`,
-              config: {
-                systemInstruction:
-                  'Extract the exact product title, numeric price, ISO currency (e.g. EUR, USD), and store name. If price is truly not present, return -1 for price.',
-                responseMimeType: 'application/json',
-                responseSchema: {
-                  type: Type.OBJECT,
-                  properties: {
-                    title: { type: Type.STRING },
-                    price: { type: Type.NUMBER },
-                    currency: { type: Type.STRING },
-                    storeName: { type: Type.STRING },
-                  },
-                  required: ['title', 'price', 'currency', 'storeName'],
-                },
-              },
-            }),
-            new Promise<null>((resolve) => setTimeout(() => resolve(null), 5000)),
-          ]);
-          if (aiRes && aiRes.text) {
-            const parsedAi = JSON.parse(aiRes.text);
-            if (!title && typeof parsedAi.title === 'string') title = parsedAi.title.trim();
-            if (price === null && typeof parsedAi.price === 'number' && parsedAi.price >= 0) {
-              price = parsedAi.price;
-            }
-            if (typeof parsedAi.currency === 'string' && parsedAi.currency) {
-              currency = parsedAi.currency;
-            }
-            if (typeof parsedAi.storeName === 'string' && parsedAi.storeName && storeName === defaultStoreName) {
-              storeName = parsedAi.storeName.trim();
-            }
-          }
-        } catch {
-          // Graceful fallback if Gemini fails
-        }
-      }
-
-      if (!title && slugFallbackTitle) {
-        title = slugFallbackTitle;
-      }
-
       if (imageUrl && !imageUrl.startsWith('http')) {
         try {
-          imageUrl = new URL(imageUrl, parsedUrl.origin).toString();
+          imageUrl = new URL(imageUrl, originUrl.origin).toString();
         } catch {
           imageUrl = '';
         }
       }
+      return $;
+    };
 
-      return res.json({
-        partial: !title || price === null,
-        blocked: false,
-        productUrl: parsedUrl.toString(),
-        storeDomain: finalDomain || storeDomain,
-        storeName: storeName || defaultStoreName,
-        title: title.slice(0, 190),
-        price,
-        currency: currency || 'EUR',
-        imageUrl: imageUrl.slice(0, 950),
+    let lastCheerio: ReturnType<typeof cheerio.load> | null = null;
+    const uaAttempts = [
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)',
+    ];
+
+    for (const ua of uaAttempts) {
+      if (title && price !== null && imageUrl) break;
+      try {
+        const response = await fetch(parsedUrl.toString(), {
+          method: 'GET',
+          redirect: 'follow',
+          signal: AbortSignal.timeout(5500),
+          headers: {
+            'User-Agent': ua,
+            Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'Accept-Language': 'de-DE,de;q=0.9,en;q=0.8',
+          },
+        });
+        finalDomain = new URL(response.url || parsedUrl.toString()).hostname.replace(/^www\./i, '');
+        if (!response.ok) {
+          blockedStatus = response.status;
+          continue;
+        }
+        const contentType = response.headers.get('content-type') || '';
+        if (!contentType.includes('text/html') && !contentType.includes('application/xhtml')) {
+          continue;
+        }
+        const html = (await response.text()).slice(0, 1_500_000);
+        lastCheerio = parseHtmlProduct(html, parsedUrl);
+      } catch {
+        // continue to next attempt
+      }
+    }
+
+    // Layer 2: Microlink public OpenGraph extractor fallback if title or image still missing
+    if (!title || !imageUrl) {
+      try {
+        const mlRes = await fetch(
+          `https://api.microlink.io/?url=${encodeURIComponent(parsedUrl.toString())}`,
+          { signal: AbortSignal.timeout(4500) }
+        );
+        if (mlRes.ok) {
+          const ml = await mlRes.json();
+          const d = ml?.data;
+          if (d) {
+            if (!title && typeof d.title === 'string' && !isGenericStoreTitle(d.title)) {
+              title = d.title.trim();
+            }
+            if (!imageUrl && typeof d.image?.url === 'string' && !isPlaceholderImage(d.image.url)) {
+              imageUrl = d.image.url;
+            }
+            if (storeName === defaultStoreName && typeof d.publisher === 'string' && d.publisher) {
+              storeName = d.publisher.trim();
+            }
+          }
+        }
+      } catch {
+        // ignore microlink fallback error
+      }
+    }
+
+    // Layer 3: Gemini Search Grounding fallback when shop blocks HTML fetch or title/price is missing
+    const ai = getGeminiClient();
+    if ((!title || price === null) && ai) {
+      try {
+        const snippet = lastCheerio
+          ? [
+              `Page title: ${lastCheerio('title').text().trim()}`,
+              `H1: ${lastCheerio('h1').first().text().trim()}`,
+              `Meta description: ${lastCheerio('meta[name="description"]').attr('content') || ''}`,
+              `Price hints: ${lastCheerio('[class*="price"], [id*="price"], [data-testid*="price"]').slice(0, 6).map((_, e) => lastCheerio!(e).text().trim()).get().join(' | ')}`,
+            ]
+              .join('\n')
+              .slice(0, 3000)
+          : '';
+
+        const aiRes = await Promise.race([
+          ai.models.generateContent({
+            model: 'gemini-4-hydrogen',
+            contents: `Finde die genauen Produktdaten für diesen Shop-Link mithilfe der Websuche:\nURL: ${parsedUrl.toString()}\nDomain: ${finalDomain}\n${snippet ? `Gelesener Seitentext:\n${snippet}\n` : ''}Antworte AUSSCHLIESSLICH mit validem JSON ohne Markdown-Block im Format:\n{"title":"...","price":29.99,"currency":"EUR","storeName":"...","imageUrl":"..."}`,
+            config: {
+              systemInstruction:
+                'Nutze Google Search, um exakt dieses Produkt anhand der URL, ASIN oder des Produkt-Slugs zu identifizieren. Gib den Produktnamen, aktuellen Preis als Zahl (oder null falls unbekannt), ISO-Währung (z. B. EUR), Shopnamen und falls auffindbar eine direkte Bild-URL als reines JSON zurück.',
+              tools: [{ googleSearch: {} }],
+            },
+          }),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 8500)),
+        ]);
+
+        if (aiRes && aiRes.text) {
+          const jsonMatch = aiRes.text.match(/\{[\s\S]*\}/);
+          if (jsonMatch) {
+            const parsedAi = JSON.parse(jsonMatch[0]);
+            if (!title && typeof parsedAi.title === 'string' && parsedAi.title.trim()) {
+              title = parsedAi.title.trim();
+            }
+            if (price === null) {
+              const p = parsePriceNumber(parsedAi.price);
+              if (p !== null && p > 0) price = p;
+            }
+            if (typeof parsedAi.currency === 'string' && parsedAi.currency.trim()) {
+              currency = parsedAi.currency.trim().toUpperCase().slice(0, 5);
+            }
+            if (
+              typeof parsedAi.storeName === 'string' &&
+              parsedAi.storeName.trim() &&
+              storeName === defaultStoreName
+            ) {
+              storeName = parsedAi.storeName.trim();
+            }
+            if (!imageUrl && typeof parsedAi.imageUrl === 'string' && parsedAi.imageUrl.startsWith('http')) {
+              imageUrl = parsedAi.imageUrl.trim();
+            }
+          }
+        }
+      } catch {
+        // graceful fallback to slug
+      }
+    }
+
+    if (!title && slugFallbackTitle) {
+      title = slugFallbackTitle;
+    }
+
+    const isBlockedFallback = Boolean(blockedStatus && !title);
+
+    return res.json({
+      partial: !title || price === null,
+      blocked: isBlockedFallback,
+      productUrl: parsedUrl.toString(),
+      storeDomain: finalDomain || storeDomain,
+      storeName: storeName || formatStoreName(finalDomain || storeDomain),
+      title: title.slice(0, 190),
+      price,
+      currency: currency || 'EUR',
+      imageUrl: imageUrl.slice(0, 950),
+      message:
+        !title && blockedStatus
+          ? `Die Website (${blockedStatus}) schützt den Direktzugriff. Bitte Produktname & Preis kurz prüfen.`
+          : !title || price === null
+            ? 'Einzelne Produktdaten konnten nicht automatisch ermittelt werden — bitte kurz ergänzen.'
+            : undefined,
+    });
+  });
+
+  // 1b. Check whether a target store URL allows iframe embedding inside the In-App Browser
+  app.get('/api/check-embeddable', async (req, res) => {
+    const rawUrl = typeof req.query.url === 'string' ? req.query.url : '';
+    if (!rawUrl) return res.json({ embeddable: false });
+    try {
+      const target = await assertSafeExternalUrl(rawUrl);
+      const host = target.hostname.toLowerCase();
+      if (
+        /(^|\.)(amazon|zalando|ebay|otto|ikea|mediamarkt|saturn|apple|nike|adidas|paypal|klarna|shopify|etsy)\./i.test(
+          host
+        )
+      ) {
+        return res.json({ embeddable: false, finalUrl: target.toString() });
+      }
+      const getRes = await fetch(target.toString(), {
+        method: 'GET',
+        redirect: 'follow',
+        signal: AbortSignal.timeout(3500),
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        },
       });
+      // Cancel body stream immediately once headers arrive
+      void getRes.body?.cancel().catch(() => {});
+      const xfo = (getRes.headers.get('x-frame-options') || '').toLowerCase();
+      const csp = (getRes.headers.get('content-security-policy') || '').toLowerCase();
+      const cspBlocks =
+        csp.includes('frame-ancestors') &&
+        !csp.includes('frame-ancestors *') &&
+        !csp.includes('frame-ancestors https:');
+      const embeddable = getRes.ok && !xfo.includes('deny') && !xfo.includes('sameorigin') && !cspBlocks;
+      return res.json({ embeddable, finalUrl: getRes.url || target.toString() });
     } catch {
-      return res.json({
-        partial: true,
-        blocked: true,
-        productUrl: parsedUrl.toString(),
-        storeDomain,
-        storeName: defaultStoreName,
-        title: slugFallbackTitle,
-        price: null,
-        currency: 'EUR',
-        imageUrl: '',
-        message: 'Website hat nicht rechtzeitig geantwortet. Bitte Produktname & Preis kurz manuell ergänzen.',
-      });
+      return res.json({ embeddable: false });
     }
   });
 
@@ -713,43 +818,131 @@ async function createApp() {
     });
   });
 
-  // 4. Server-side Google Geocoding REST API proxy (avoids CORS CF1)
+  // 3b. Address Autocomplete Fallback (uses Nominatim addressdetails=1 when client Places New is restricted/offline)
+  app.post('/api/address-suggest', async (req, res) => {
+    const queryText = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
+    if (queryText.length < 4) {
+      return res.json({ suggestions: [] });
+    }
+    try {
+      const nomRes = await fetch(
+        `https://nominatim.openstreetmap.org/search?format=json&limit=5&addressdetails=1&countrycodes=de,at,ch&q=${encodeURIComponent(queryText)}`,
+        {
+          headers: {
+            'User-Agent': 'WunschBote/1.0',
+            'Accept-Language': 'de',
+          },
+          signal: AbortSignal.timeout(5000),
+        }
+      );
+      if (!nomRes.ok) return res.json({ suggestions: [] });
+      const raw = (await nomRes.json()) as Array<{
+        display_name?: string;
+        lat?: string;
+        lon?: string;
+        address?: {
+          road?: string;
+          pedestrian?: string;
+          house_number?: string;
+          postcode?: string;
+          city?: string;
+          town?: string;
+          village?: string;
+          municipality?: string;
+        };
+      }>;
+      const suggestions = raw.map((entry, idx) => {
+        const a = entry.address || {};
+        const road = a.road || a.pedestrian || '';
+        const street = [road, a.house_number].filter(Boolean).join(' ').trim() || queryText;
+        const plz = a.postcode || '';
+        const cityVal = a.city || a.town || a.village || a.municipality || '';
+        const label =
+          [street, [plz, cityVal].filter(Boolean).join(' ')].filter(Boolean).join(', ') ||
+          entry.display_name ||
+          street;
+        return {
+          id: `nom_${idx}_${plz}`,
+          label,
+          streetAddress: street,
+          postalCode: plz,
+          city: cityVal,
+          lat: entry.lat ? Number.parseFloat(entry.lat) : 52.52,
+          lng: entry.lon ? Number.parseFloat(entry.lon) : 13.405,
+        };
+      });
+      return res.json({ suggestions });
+    } catch {
+      return res.json({ suggestions: [] });
+    }
+  });
+
+  // 4. Geocode destination or hub address (Google Geocoding with Referer + OpenStreetMap Nominatim fallback)
   app.post('/api/geocode', async (req, res) => {
     const address = typeof req.body?.address === 'string' ? req.body.address.trim() : '';
     if (!address) {
       return res.status(400).json({ error: 'Adresse fehlt.' });
     }
     const mapsKey = process.env.VITE_GOOGLE_MAPS_API_KEY || process.env.GOOGLE_MAPS_API_KEY;
-    if (!mapsKey) {
-      return res.status(503).json({ error: 'Google Maps API-Schlüssel nicht konfiguriert.' });
+    const refererHeader = req.get('referer') || req.get('origin') || process.env.APP_URL || 'https://localhost:3000/';
+
+    if (mapsKey) {
+      try {
+        const geoRes = await fetch(
+          `https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(address)}&language=de&key=${encodeURIComponent(mapsKey)}`,
+          {
+            headers: refererHeader ? { Referer: refererHeader } : undefined,
+            signal: AbortSignal.timeout(5000),
+          }
+        );
+        if (geoRes.status === 429) {
+          return res.status(429).json({ error: 'RESOURCE_EXHAUSTED' });
+        }
+        const data = await geoRes.json();
+        if (data.status === 'OVER_QUERY_LIMIT' || data.status === 'RESOURCE_EXHAUSTED') {
+          return res.status(429).json({ error: 'RESOURCE_EXHAUSTED' });
+        }
+        const first = data?.results?.[0];
+        if (first?.geometry?.location) {
+          return res.json({
+            lat: first.geometry.location.lat,
+            lng: first.geometry.location.lng,
+            formattedAddress: first.formatted_address,
+          });
+        }
+      } catch {
+        // Fall through to Nominatim
+      }
     }
 
+    // Fallback to OpenStreetMap Nominatim when HTTP-referrer-restricted Maps key blocks server-side REST
     try {
-      const geoRes = await fetch(
-        `https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(address)}&language=de&key=${encodeURIComponent(mapsKey)}`,
-        { signal: AbortSignal.timeout(6000) }
+      const nomRes = await fetch(
+        `https://nominatim.openstreetmap.org/search?format=json&limit=1&addressdetails=1&q=${encodeURIComponent(address)}`,
+        {
+          headers: {
+            'User-Agent': 'WunschBote/1.0',
+            'Accept-Language': 'de',
+          },
+          signal: AbortSignal.timeout(5500),
+        }
       );
-      if (geoRes.status === 429) {
-        return res.status(429).json({ error: 'RESOURCE_EXHAUSTED' });
+      if (nomRes.ok) {
+        const nomData = (await nomRes.json()) as Array<{ lat?: string; lon?: string; display_name?: string }>;
+        const firstNom = nomData?.[0];
+        if (firstNom?.lat && firstNom?.lon) {
+          return res.json({
+            lat: Number.parseFloat(firstNom.lat),
+            lng: Number.parseFloat(firstNom.lon),
+            formattedAddress: firstNom.display_name || address,
+          });
+        }
       }
-      const data = await geoRes.json();
-      if (data.status === 'OVER_QUERY_LIMIT' || data.status === 'RESOURCE_EXHAUSTED') {
-        return res.status(429).json({ error: 'RESOURCE_EXHAUSTED' });
-      }
-      const first = data?.results?.[0];
-      if (!first?.geometry?.location) {
-        return res.status(404).json({ error: 'Ort konnte nicht geocodiert werden.' });
-      }
-      return res.json({
-        lat: first.geometry.location.lat,
-        lng: first.geometry.location.lng,
-        formattedAddress: first.formatted_address,
-      });
-    } catch (err) {
-      return res.status(500).json({
-        error: err instanceof Error ? err.message : 'Geocoding fehlgeschlagen.',
-      });
+    } catch {
+      // ignore Nominatim fallback failure
     }
+
+    return res.status(404).json({ error: 'Ort konnte nicht geocodiert werden.' });
   });
 
   // 5. Generate RFC 5545 .ics Wallet/Calendar Delivery Pass
@@ -864,11 +1057,36 @@ async function createApp() {
     return res.json({ ok: true, hasPurchaseActivity: true, lastPurchaseAt: now });
   });
 
+  // 7. Public App Config (provides public Shared App URL instead of Google AI Studio ais-dev URL for Mom share links)
+  app.get('/api/app-config', (req, res) => {
+    const rawEnvUrl = process.env.SHARED_APP_URL || process.env.APP_URL || '';
+    const hostOrigin = req.get('host') ? `${req.protocol}://${req.get('host')}` : '';
+    const base = (rawEnvUrl || hostOrigin).replace(/\/+$/, '');
+    const shareBaseUrl = base.replace(/^https:\/\/ais-dev-/i, 'https://ais-pre-');
+    return res.json({ shareBaseUrl });
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
+    });
+    app.get('/@vite/client', async (_req, res, next) => {
+      try {
+        const result = await vite.transformRequest('/@vite/client');
+        if (result?.code) {
+          const patched = result.code.replace(
+            'async connect({ onMessage, onDisconnection }) {',
+            'async connect() { return;'
+          );
+          res.setHeader('Content-Type', 'application/javascript');
+          return res.send(patched);
+        }
+      } catch {
+        // fall through to vite.middlewares
+      }
+      return next();
     });
     app.use(vite.middlewares);
   } else {

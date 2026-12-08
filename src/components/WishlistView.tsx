@@ -45,10 +45,30 @@ export const WishlistView: React.FC<WishlistViewProps> = ({
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(wishlist.title);
 
-  const shareUrl =
-    typeof window !== 'undefined'
-      ? `${window.location.origin}/?list=${encodeURIComponent(wishlist.id)}&role=mom`
-      : '';
+  const [serverShareBase, setServerShareBase] = useState<string>('');
+
+  useEffect(() => {
+    fetch('/api/app-config')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((cfg: { shareBaseUrl?: string } | null) => {
+        if (cfg?.shareBaseUrl) setServerShareBase(cfg.shareBaseUrl);
+      })
+      .catch(() => {
+        // ignore offline
+      });
+  }, []);
+
+  const resolvedOrigin = (() => {
+    if (serverShareBase) return serverShareBase.replace(/\/+$/, '');
+    if (typeof window !== 'undefined') {
+      return window.location.origin.replace(/^https:\/\/ais-dev-/i, 'https://ais-pre-');
+    }
+    return '';
+  })();
+
+  const shareUrl = resolvedOrigin
+    ? `${resolvedOrigin}/mutter/${encodeURIComponent(wishlist.id)}`
+    : '';
 
   useEffect(() => {
     setTitleDraft(wishlist.title);
@@ -200,12 +220,15 @@ export const WishlistView: React.FC<WishlistViewProps> = ({
       {/* Empty State */}
       {items.length === 0 ? (
         <div className="liquid-glass rounded-3xl p-8 sm:p-12 grid grid-cols-1 md:grid-cols-12 gap-8 items-center">
-          <div className="md:col-span-5 aspect-[4/3] rounded-2xl overflow-hidden">
-            <img
-              src="/src/assets/images/empty_wishlist_box_1796731106576.jpg"
-              alt="Leere Geschenkbox"
-              className="w-full h-full object-cover"
-            />
+          <div className="md:col-span-5 aspect-[4/3] rounded-2xl overflow-hidden bg-gradient-to-br from-rose-900 via-rose-950 to-slate-950 flex flex-col items-center justify-center p-6 text-white relative">
+            <div className="absolute inset-0 bg-[radial-gradient(circle_at_30%_30%,rgba(251,191,36,0.28),transparent_65%)]" />
+            <motion.div
+              animate={{ y: [0, -8, 0], rotate: [-2, 2, -2] }}
+              transition={{ duration: 4, repeat: Infinity, ease: 'easeInOut' }}
+              className="relative w-24 h-24 rounded-3xl bg-gradient-to-br from-amber-300 to-amber-500 text-rose-950 flex items-center justify-center shadow-2xl"
+            >
+              <Gift className="w-11 h-11" />
+            </motion.div>
           </div>
           <div className="md:col-span-7 space-y-4">
             <h3 className="text-2xl font-display font-semibold text-slate-900 dark:text-white">

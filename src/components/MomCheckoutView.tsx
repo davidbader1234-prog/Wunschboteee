@@ -3,14 +3,19 @@ import { motion, AnimatePresence } from 'motion/react';
 import { useMapsLibrary } from '@vis.gl/react-google-maps';
 import {
   ArrowLeft,
+  Check,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Copy,
   ExternalLink,
-  Gift,
+  Loader2,
   Lock,
   MapPin,
+  MoreHorizontal,
   Package,
   RotateCcw,
+  Share2,
   ShoppingBag,
   Star,
   Truck,
@@ -18,6 +23,7 @@ import {
 } from 'lucide-react';
 import { useAutocompleteSuggestions } from '../hooks/useAutocompleteSuggestions';
 import { SignaturePad } from './SignaturePad';
+import { unlockAudioContext } from '../lib/notifications';
 import type { DeliveryAddress, ShopGroup, Wishlist, WishlistItem } from '../types';
 
 interface MomCheckoutViewProps {
@@ -72,13 +78,31 @@ export const MomCheckoutView: React.FC<MomCheckoutViewProps> = ({
   const [formError, setFormError] = useState<string | null>(null);
   const [showSuggestions, setShowSuggestions] = useState(false);
 
-  // Multi-Shop Popup Queue State
+  // Multi-Shop Simultaneous In-App Browser Queue State
   const [shopQueue, setShopQueue] = useState<ShopGroup[]>([]);
   const [activeShopIndex, setActiveShopIndex] = useState<number | null>(null);
+  const [embeddableMap, setEmbeddableMap] = useState<Record<string, boolean | null>>({});
+  const [showBrowserMenu, setShowBrowserMenu] = useState(false);
   const [copiedAddress, setCopiedAddress] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [returnedFromStore, setReturnedFromStore] = useState(false);
+  const [autoProgressNotice, setAutoProgressNotice] = useState<string | null>(null);
   const storePopupAnchorRef = useRef<HTMLAnchorElement | null>(null);
+  const externalVisitRef = useRef<{ shopIndex: number; launchedAt: number } | null>(null);
+
+  // Fallback suggestions when client Places API (New) returns error or zero matches
+  const [fallbackSuggestions, setFallbackSuggestions] = useState<
+    Array<{
+      id: string;
+      label: string;
+      streetAddress: string;
+      postalCode: string;
+      city: string;
+      lat: number;
+      lng: number;
+    }>
+  >([]);
+  const [fallbackLoading, setFallbackLoading] = useState(false);
 
   // Background geocoding whenever user types street + postalCode + city manually
   useEffect(() => {
@@ -112,21 +136,17 @@ export const MomCheckoutView: React.FC<MomCheckoutViewProps> = ({
     return () => window.clearTimeout(timer);
   }, [streetInput, postalCode, city]);
 
-  // Detect when Mom closes or returns from an external Store Pop-up / Safari View Controller
-  useEffect(() => {
-    if (activeShopIndex === null) return;
-    const handleReturn = () => {
-      if (document.visibilityState === 'visible') {
-        setReturnedFromStore(true);
-      }
-    };
-    window.addEventListener('focus', handleReturn);
-    document.addEventListener('visibilitychange', handleReturn);
-    return () => {
-      window.removeEventListener('focus', handleReturn);
-      document.removeEventListener('visibilitychange', handleReturn);
-    };
-  }, [activeShopIndex]);
+  const selectedItems = useMemo(
+    () => items.filter((item) => !excludedIds.includes(item.id)),
+    [items, excludedIds]
+  );
+
+  const totalPrice = useMemo(
+    () => selectedItems.reduce((sum, it) => sum + it.price * (it.quantity || 1), 0),
+    [selectedItems]
+  );
+
+  const mainCurrency = selectedItems[0]?.currency || 'EUR';
 
   const getStoreLaunchUrl = (shop: ShopGroup): string => {
     const shopifyVariants = shop.items
@@ -148,9 +168,12 @@ export const MomCheckoutView: React.FC<MomCheckoutViewProps> = ({
     return `https://${shop.shopDomain}`;
   };
 
-  const launchStorePopupSync = (url?: string) => {
+  const launchStorePopupSync = (url?: string, shopIndex?: number) => {
     if (!url || !storePopupAnchorRef.current) return;
     try {
+      if (typeof shopIndex === 'number') {
+        externalVisitRef.current = { shopIndex, launchedAt: Date.now() };
+      }
       const normalized = url.startsWith('http://') || url.startsWith('https://') ? url : `https://${url}`;
       storePopupAnchorRef.current.href = normalized;
       storePopupAnchorRef.current.click();
@@ -159,28 +182,160 @@ export const MomCheckoutView: React.FC<MomCheckoutViewProps> = ({
     }
   };
 
+  // Automatic return detector: when Mom returns from ROKR / external store checkout sheet, automatically close it and open the next shop (or finish)
+  useEffect(() => {
+    if (activeShopIndex === null) return;
+    const handleReturn = () => {
+      if (document.visibilityState !== 'visible') return;
+      setReturnedFromStore(true);
+
+      const visit = externalVisitRef.current;
+      if (!visit) return;
+      if (Date.now() - visit.launchedAt < 1200) return;
+
+      externalVisitRef.current = null;
+      const finishedShop = shopQueue[visit.shopIndex];
+      const updated = shopQueue.map((g, idx) =>
+        idx === visit.shopIndex ? { ...g, completed: true } : g
+      );
+      setShopQueue(updated);
+
+      const nextIdx = updated.findIndex((g) => !g.completed);
+      if (nextIdx >= 0) {
+        const nextShop = updated[nextIdx];
+        setAutoProgressNotice(
+          `Rückkehr von ${finishedShop?.shopName || 'Shop'} erkannt — öffne automatisch ${nextShop.shopName}…`
+        );
+        setReturnedFromStore(false);
+        setActiveShopIndex(nextIdx);
+        window.setTimeout(() => {
+          launchStorePopupSync(getStoreLaunchUrl(nextShop), nextIdx);
+        }, 450);
+      } else {
+        setAutoProgressNotice(
+          `Zahlung bei ${finishedShop?.shopName || 'allen Shops'} abgeschlossen — starte Bescherung…`
+        );
+        setActiveShopIndex(null);
+        setIsSubmitting(true);
+        void onCompleteOrder({
+          selectedItems,
+          address: {
+            firstName: firstName.trim(),
+            lastName: lastName.trim(),
+            streetAddress: streetInput.trim(),
+            postalCode: postalCode.trim(),
+            city: city.trim(),
+            lat: coords.lat,
+            lng: coords.lng,
+          },
+          signatureSvgPath,
+          shopGroups: updated,
+        }).finally(() => {
+          setIsSubmitting(false);
+        });
+      }
+    };
+
+    window.addEventListener('focus', handleReturn);
+    document.addEventListener('visibilitychange', handleReturn);
+    return () => {
+      window.removeEventListener('focus', handleReturn);
+      document.removeEventListener('visibilitychange', handleReturn);
+    };
+  }, [
+    activeShopIndex,
+    shopQueue,
+    selectedItems,
+    firstName,
+    lastName,
+    streetInput,
+    postalCode,
+    city,
+    coords.lat,
+    coords.lng,
+    signatureSvgPath,
+    onCompleteOrder,
+  ]);
+
+  // Pre-check iframe embeddability for all shops in simultaneous queue
+  useEffect(() => {
+    if (activeShopIndex === null || shopQueue.length === 0) return;
+    let cancelled = false;
+    for (const sh of shopQueue) {
+      if (embeddableMap[sh.shopDomain] !== undefined) continue;
+      setEmbeddableMap((prev) => ({ ...prev, [sh.shopDomain]: null }));
+      const targetUrl = getStoreLaunchUrl(sh);
+      void fetch(`/api/check-embeddable?url=${encodeURIComponent(targetUrl)}`)
+        .then((r) => (r.ok ? r.json() : { embeddable: false }))
+        .then((data) => {
+          if (cancelled) return;
+          setEmbeddableMap((prev) => ({
+            ...prev,
+            [sh.shopDomain]: Boolean(data?.embeddable),
+          }));
+        })
+        .catch(() => {
+          if (cancelled) return;
+          setEmbeddableMap((prev) => ({ ...prev, [sh.shopDomain]: false }));
+        });
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [activeShopIndex, shopQueue, embeddableMap]);
+
   // Google Places Autocomplete (New) — triggers strictly after >= 4 characters
   const { suggestions, isLoading: suggestionsLoading, error: autocompleteError, retry, resetSession } =
     useAutocompleteSuggestions(
       streetInput,
       {
         language: 'de',
-        includedPrimaryTypes: ['street_address', 'premise', 'route'],
+        region: 'DE',
+        includedPrimaryTypes: ['geocode'],
+        includedRegionCodes: ['de', 'at', 'ch'],
       },
       4
     );
 
-  const selectedItems = useMemo(
-    () => items.filter((item) => !excludedIds.includes(item.id)),
-    [items, excludedIds]
-  );
+  // Automatic fallback address lookup when Places API (New) returns error or zero predictions
+  useEffect(() => {
+    const q = streetInput.trim();
+    if (q.length < 4) {
+      setFallbackSuggestions([]);
+      setFallbackLoading(false);
+      return;
+    }
+    if (!autocompleteError && (suggestionsLoading || suggestions.length > 0)) {
+      setFallbackSuggestions([]);
+      return;
+    }
 
-  const totalPrice = useMemo(
-    () => selectedItems.reduce((sum, it) => sum + it.price * (it.quantity || 1), 0),
-    [selectedItems]
-  );
+    let cancelled = false;
+    setFallbackLoading(true);
+    const timer = window.setTimeout(() => {
+      void fetch('/api/address-suggest', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: q }),
+      })
+        .then((r) => (r.ok ? r.json() : { suggestions: [] }))
+        .then((data) => {
+          if (cancelled) return;
+          setFallbackSuggestions(Array.isArray(data?.suggestions) ? data.suggestions : []);
+        })
+        .catch(() => {
+          if (!cancelled) setFallbackSuggestions([]);
+        })
+        .finally(() => {
+          if (!cancelled) setFallbackLoading(false);
+        });
+    }, 320);
 
-  const mainCurrency = selectedItems[0]?.currency || 'EUR';
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [streetInput, autocompleteError, suggestionsLoading, suggestions.length]);
 
   const formatMoney = (amount: number, currency: string) =>
     new Intl.NumberFormat('de-DE', {
@@ -224,6 +379,7 @@ export const MomCheckoutView: React.FC<MomCheckoutViewProps> = ({
         });
       }
       setShowSuggestions(false);
+      setFallbackSuggestions([]);
       resetSession();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -231,6 +387,21 @@ export const MomCheckoutView: React.FC<MomCheckoutViewProps> = ({
         window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
       }
     }
+  };
+
+  const handleSelectFallbackAddress = (item: {
+    streetAddress: string;
+    postalCode: string;
+    city: string;
+    lat: number;
+    lng: number;
+  }) => {
+    setStreetInput(item.streetAddress || streetInput);
+    if (item.postalCode) setPostalCode(item.postalCode);
+    if (item.city) setCity(item.city);
+    setCoords({ lat: item.lat, lng: item.lng });
+    setShowSuggestions(false);
+    setFallbackSuggestions([]);
   };
 
   const handleStartCheckoutQueue = (e: React.FormEvent) => {
@@ -270,13 +441,17 @@ export const MomCheckoutView: React.FC<MomCheckoutViewProps> = ({
     }
 
     const groups = Object.values(grouped);
+    unlockAudioContext();
     setShopQueue(groups);
+    setEmbeddableMap({});
+    setShowBrowserMenu(false);
     setReturnedFromStore(false);
+    setAutoProgressNotice(null);
     setActiveShopIndex(0);
 
-    // Synchronously launch Shop 1 real website in external browser tab / Homescreen Safari Sheet
+    // Synchronously launch Shop 1 real website so returning from Shop 1 automatically advances to Shop 2!
     if (groups[0]) {
-      launchStorePopupSync(getStoreLaunchUrl(groups[0]));
+      launchStorePopupSync(getStoreLaunchUrl(groups[0]), 0);
     }
   };
 
@@ -291,39 +466,40 @@ export const MomCheckoutView: React.FC<MomCheckoutViewProps> = ({
     }
   };
 
-  const handleAdvanceToNextShop = () => {
+  const openShopIndices = useMemo(
+    () => shopQueue.map((g, idx) => (!g.completed ? idx : -1)).filter((idx) => idx >= 0),
+    [shopQueue]
+  );
+
+  const nextOpenShopIndex = useMemo(() => {
+    if (activeShopIndex === null) return null;
+    const after = shopQueue.findIndex((g, idx) => !g.completed && idx > activeShopIndex);
+    if (after >= 0) return after;
+    const before = shopQueue.findIndex((g, idx) => !g.completed && idx !== activeShopIndex);
+    return before >= 0 ? before : null;
+  }, [shopQueue, activeShopIndex]);
+
+  const handleCloseCurrentShopAndAdvance = async () => {
     if (activeShopIndex === null) return;
+    unlockAudioContext();
+    externalVisitRef.current = null;
     const updated = shopQueue.map((g, idx) =>
       idx === activeShopIndex ? { ...g, completed: true } : g
     );
     setShopQueue(updated);
-    const nextIdx = activeShopIndex + 1;
-    if (nextIdx < updated.length) {
-      setReturnedFromStore(false);
-      setActiveShopIndex(null);
-      window.setTimeout(() => {
-        setActiveShopIndex(nextIdx);
-      }, 200);
-    }
-  };
+    setShowBrowserMenu(false);
 
-  const handleCompleteShopPopup = async () => {
-    if (activeShopIndex === null) return;
-    const updated = shopQueue.map((g, idx) =>
-      idx === activeShopIndex ? { ...g, completed: true } : g
-    );
-    setShopQueue(updated);
-
-    const nextIdx = activeShopIndex + 1;
-    if (nextIdx < updated.length) {
-      launchStorePopupSync(getStoreLaunchUrl(updated[nextIdx]));
+    const remainingIdx = updated.findIndex((g) => !g.completed);
+    if (remainingIdx >= 0) {
       setReturnedFromStore(false);
-      setActiveShopIndex(null);
-      window.setTimeout(() => {
-        setActiveShopIndex(nextIdx);
-      }, 220);
+      setAutoProgressNotice(null);
+      setActiveShopIndex(remainingIdx);
+      const nextShop = updated[remainingIdx];
+      if (embeddableMap[nextShop.shopDomain] === false) {
+        launchStorePopupSync(getStoreLaunchUrl(nextShop), remainingIdx);
+      }
     } else {
-      // All shop windows finished! Complete order & launch realistic Christmas Delivery Cinema
+      // All shop windows closed! Complete order & launch self-animated Christmas Delivery Cinema + Lottie Ho-Ho-Ho
       setActiveShopIndex(null);
       setIsSubmitting(true);
       try {
@@ -347,7 +523,26 @@ export const MomCheckoutView: React.FC<MomCheckoutViewProps> = ({
     }
   };
 
+  const handleShareShopLink = async (shop: ShopGroup) => {
+    const url = getStoreLaunchUrl(shop);
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        await navigator.share({ title: shop.shopName, url });
+        return;
+      } catch {
+        // ignore cancel
+      }
+    }
+    try {
+      await navigator.clipboard.writeText(url);
+    } catch {
+      // ignore
+    }
+  };
+
   const activeShop = activeShopIndex !== null ? shopQueue[activeShopIndex] : null;
+  const activeShopUrl = activeShop ? getStoreLaunchUrl(activeShop) : '';
+  const activeShopEmbeddable = activeShop ? embeddableMap[activeShop.shopDomain] : null;
 
   return (
     <div className="space-y-8">
@@ -576,37 +771,56 @@ export const MomCheckoutView: React.FC<MomCheckoutViewProps> = ({
                 </p>
               )}
 
-              {autocompleteError && (
+              {autocompleteError && fallbackSuggestions.length === 0 && !fallbackLoading && (
                 <div className="mt-1.5 text-xs text-amber-700 dark:text-amber-300 flex items-center gap-2">
-                  <span>Adressvorschläge vorübergehend nicht verfügbar.</span>
+                  <span>Google Adressvorschläge kurz nicht erreichbar.</span>
                   <button type="button" onClick={retry} className="underline">
                     Erneut versuchen
                   </button>
                 </div>
               )}
 
-              {showSuggestions && streetInput.trim().length >= 4 && (suggestionsLoading || suggestions.length > 0) && (
-                <div className="absolute z-30 left-0 right-0 mt-1.5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-xl overflow-hidden">
-                  {suggestionsLoading && (
-                    <div className="px-4 py-3 text-xs text-slate-500">Suche Adressen…</div>
-                  )}
-                  {suggestions.map((sug) => {
-                    const pred = sug.placePrediction;
-                    if (!pred) return null;
-                    return (
-                      <button
-                        key={pred.placeId || pred.text.text}
-                        type="button"
-                        onClick={() => void handleSelectAddress(sug)}
-                        className="w-full text-left px-4 py-3 text-sm text-slate-800 dark:text-slate-100 hover:bg-rose-50 dark:hover:bg-rose-950/40 border-b last:border-b-0 border-slate-100 dark:border-slate-800 flex items-center gap-2.5 transition-colors"
-                      >
-                        <MapPin className="w-4 h-4 text-rose-700 dark:text-rose-400 shrink-0" />
-                        <span className="truncate">{pred.text.text}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
+              {showSuggestions &&
+                streetInput.trim().length >= 4 &&
+                (suggestionsLoading ||
+                  fallbackLoading ||
+                  suggestions.length > 0 ||
+                  fallbackSuggestions.length > 0) && (
+                  <div className="absolute z-30 left-0 right-0 mt-1.5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-xl overflow-hidden">
+                    {(suggestionsLoading || fallbackLoading) &&
+                      suggestions.length === 0 &&
+                      fallbackSuggestions.length === 0 && (
+                        <div className="px-4 py-3 text-xs text-slate-500">Suche Adressen…</div>
+                      )}
+                    {suggestions.map((sug) => {
+                      const pred = sug.placePrediction;
+                      if (!pred) return null;
+                      return (
+                        <button
+                          key={pred.placeId || pred.text.text}
+                          type="button"
+                          onClick={() => void handleSelectAddress(sug)}
+                          className="w-full text-left px-4 py-3 text-sm text-slate-800 dark:text-slate-100 hover:bg-rose-50 dark:hover:bg-rose-950/40 border-b last:border-b-0 border-slate-100 dark:border-slate-800 flex items-center gap-2.5 transition-colors"
+                        >
+                          <MapPin className="w-4 h-4 text-rose-700 dark:text-rose-400 shrink-0" />
+                          <span className="truncate">{pred.text.text}</span>
+                        </button>
+                      );
+                    })}
+                    {suggestions.length === 0 &&
+                      fallbackSuggestions.map((item) => (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => handleSelectFallbackAddress(item)}
+                          className="w-full text-left px-4 py-3 text-sm text-slate-800 dark:text-slate-100 hover:bg-rose-50 dark:hover:bg-rose-950/40 border-b last:border-b-0 border-slate-100 dark:border-slate-800 flex items-center gap-2.5 transition-colors"
+                        >
+                          <MapPin className="w-4 h-4 text-rose-700 dark:text-rose-400 shrink-0" />
+                          <span className="truncate">{item.label}</span>
+                        </button>
+                      ))}
+                  </div>
+                )}
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
@@ -699,200 +913,334 @@ export const MomCheckoutView: React.FC<MomCheckoutViewProps> = ({
         </div>
       )}
 
-      {/* Sequential Multi-Shop Checkout Popup Window */}
+      {/* Pinterest-Style Simultaneous Multi-Shop In-App Browser (IMG_0425 layout) */}
       <AnimatePresence>
         {activeShop && activeShopIndex !== null && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-md sm:p-4">
             <motion.div
               key={activeShop.shopDomain}
-              initial={{ opacity: 0, y: 18, scale: 0.96 }}
+              initial={{ opacity: 0, y: 20, scale: 0.98 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, y: -14, scale: 0.96 }}
+              exit={{ opacity: 0, y: 16, scale: 0.98 }}
               transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
-              className="w-full max-w-2xl max-h-[92vh] overflow-y-auto liquid-glass rounded-3xl border border-slate-200 dark:border-slate-700 shadow-2xl overflow-hidden"
+              className="w-full h-full sm:h-[92vh] sm:max-w-4xl bg-white dark:bg-[#0D111A] sm:rounded-3xl border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden flex flex-col"
             >
-              {/* Simulated Browser Popup Chrome — WunschBote Checkout-Überwacher */}
-              <div className="px-5 py-3.5 bg-slate-100/90 dark:bg-slate-800/90 border-b border-slate-200 dark:border-slate-700 flex items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5 text-xs text-slate-700 dark:text-slate-200 min-w-0">
-                  <Lock className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                  <img
-                    src={`https://www.google.com/s2/favicons?domain=${encodeURIComponent(activeShop.shopDomain)}&sz=32`}
-                    alt=""
-                    className="w-4 h-4 rounded-sm shrink-0"
-                  />
-                  <span className="font-mono-num truncate">
-                    Überwacher ({activeShopIndex + 1}/{shopQueue.length}) · https://{activeShop.shopDomain}
-                  </span>
-                </div>
+              {/* Pinterest Top Bar: X | Lock + domain | ... */}
+              <div className="h-14 px-4 bg-white/95 dark:bg-slate-900/95 backdrop-blur-xl border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 shrink-0">
                 <button
                   type="button"
                   onClick={() => setActiveShopIndex(null)}
-                  className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 dark:hover:text-white"
-                  aria-label="Fenster abbrechen"
+                  className="w-9 h-9 rounded-full flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                  aria-label="In-App Browser schließen"
                 >
-                  <X className="w-4 h-4" />
+                  <X className="w-5 h-5" />
                 </button>
-              </div>
 
-              <div className="p-6 space-y-5">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div>
-                    <p className="text-xs text-rose-800 dark:text-rose-400 font-medium">
-                      Live-Überwacher · {activeShop.shopName}
-                    </p>
-                    <h4 className="text-xl font-display font-semibold text-slate-900 dark:text-white">
-                      {activeShop.items.length} {activeShop.items.length === 1 ? 'Artikel' : 'Artikel'} im {activeShop.shopName}-Checkout
-                    </h4>
-                  </div>
-                  <div className="text-right">
-                    <span className="text-xs text-slate-500 dark:text-slate-400 block">Zwischensumme</span>
-                    <span className="text-xl font-semibold font-mono-num text-slate-900 dark:text-white">
-                      {formatMoney(activeShop.subtotal, mainCurrency)}
-                    </span>
-                  </div>
+                <div className="flex items-center gap-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 min-w-0">
+                  <Lock className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                  <span className="truncate font-mono-num">www.{activeShop.shopDomain.replace(/^www\./i, '')}</span>
                 </div>
 
-                {/* Primary Direct Real Website Launch Button (100% reliable in iframe, Safari, Chrome & Homescreen PWA) */}
-                <a
-                  href={getStoreLaunchUrl(activeShop)}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="w-full min-h-[48px] px-5 py-3 rounded-2xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-sm font-semibold inline-flex items-center justify-center gap-2 shadow-lg hover:opacity-95 transition-opacity"
-                >
-                  Originale {activeShop.shopName}-Website jetzt im Browser-Pop-up öffnen
-                  <ExternalLink className="w-4 h-4" />
-                </a>
-
-                {returnedFromStore ? (
-                  <div className="rounded-2xl bg-emerald-500/15 border border-emerald-500/35 px-4 py-3 text-xs text-emerald-900 dark:text-emerald-200 font-medium">
-                    Rückkehr von {activeShop.shopName} erkannt! Falls die Bezahlung abgeschlossen ist, bestätige unten, damit {activeShopIndex + 1 < shopQueue.length ? `${shopQueue[activeShopIndex + 1].shopName} als Nächstes öffnet` : 'die Animation startet'}.
-                  </div>
-                ) : (
-                  <div className="rounded-2xl bg-amber-500/10 border border-amber-500/30 px-4 py-3 text-xs text-amber-900 dark:text-amber-200">
-                    Überwacher aktiv: Schließe deinen Kauf auf der geöffneten {activeShop.shopName}-Seite ab und kehre danach hierher zurück.
-                  </div>
-                )}
-
-                {/* Items inside this shop's popup cart */}
-                <div className="liquid-glass-card rounded-2xl divide-y divide-white/40 dark:divide-slate-800">
-                  {activeShop.items.map((item) => (
-                    <div key={item.id} className="p-3.5 flex items-center justify-between gap-3">
-                      <div className="flex items-center gap-3 min-w-0">
-                        <div className="w-12 h-12 rounded-xl bg-slate-100/80 dark:bg-slate-800/80 overflow-hidden shrink-0 flex items-center justify-center">
-                          {item.imageUrl ? (
-                            <img
-                              src={item.imageUrl}
-                              alt={item.title}
-                              referrerPolicy="no-referrer"
-                              className="w-full h-full object-cover"
-                            />
-                          ) : (
-                            <Package className="w-5 h-5 text-slate-400" />
-                          )}
-                        </div>
-                        <div className="min-w-0">
-                          <p className="text-sm font-medium text-slate-900 dark:text-white truncate">
-                            {item.title}
-                          </p>
-                          <p className="text-xs font-mono-num text-slate-500 dark:text-slate-400">
-                            {formatMoney(item.price, item.currency)}
-                          </p>
-                        </div>
-                      </div>
-                      <a
-                        href={item.productUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="liquid-glass-card px-3 py-2 rounded-xl text-xs font-medium text-slate-800 dark:text-slate-200 hover:opacity-90 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
-                      >
-                        Im Store öffnen <ExternalLink className="w-3.5 h-3.5" />
-                      </a>
-                    </div>
-                  ))}
-                </div>
-
-                {/* One-click Copy Delivery Address for pasting into Shop Checkout */}
-                <div className="rounded-2xl bg-slate-50/80 dark:bg-slate-900/70 border border-slate-200/80 dark:border-slate-800 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div className="text-xs text-slate-700 dark:text-slate-300">
-                    <span className="font-semibold block">Lieferadresse für {activeShop.shopName}:</span>
-                    <span>
-                      {firstName} {lastName}, {streetInput}, {postalCode} {city}
-                    </span>
-                  </div>
+                <div className="relative">
                   <button
                     type="button"
-                    onClick={() => void handleCopyDeliveryAddress()}
-                    className="liquid-glass-card px-3 py-2 rounded-xl text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                    onClick={() => setShowBrowserMenu((o) => !o)}
+                    aria-label="Shop-Optionen"
+                    className="w-9 h-9 rounded-full flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
                   >
-                    <Copy className="w-3.5 h-3.5" />
-                    {copiedAddress ? 'Kopiert!' : 'Adresse kopieren'}
+                    <MoreHorizontal className="w-5 h-5" />
+                  </button>
+                  {showBrowserMenu && (
+                    <div className="absolute right-0 mt-1 w-60 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-xl py-1.5 z-30 text-xs">
+                      <a
+                        href={activeShopUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={() => setShowBrowserMenu(false)}
+                        className="flex items-center justify-between px-4 py-2.5 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                      >
+                        <span>{activeShop.shopName} im Browser öffnen</span>
+                        <ExternalLink className="w-3.5 h-3.5" />
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void handleCopyDeliveryAddress();
+                          setShowBrowserMenu(false);
+                        }}
+                        className="w-full text-left px-4 py-2.5 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                      >
+                        Lieferadresse kopieren
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Simultaneous Multi-Shop Tab Strip (all shops open together, close one by one) */}
+              <div className="px-4 py-2 bg-slate-50/95 dark:bg-slate-950/90 border-b border-slate-200 dark:border-slate-800 flex items-center gap-2 overflow-x-auto shrink-0">
+                <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap shrink-0">
+                  Offene Shops ({openShopIndices.length}/{shopQueue.length}):
+                </span>
+                {shopQueue.map((shopItem, idx) => {
+                  const isActive = idx === activeShopIndex;
+                  return (
+                    <button
+                      key={shopItem.shopDomain}
+                      type="button"
+                      disabled={shopItem.completed}
+                      onClick={() => {
+                        setReturnedFromStore(false);
+                        setActiveShopIndex(idx);
+                      }}
+                      className={`px-3 py-1.5 rounded-full text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-all ${
+                        shopItem.completed
+                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 line-through opacity-75'
+                          : isActive
+                            ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 shadow-sm'
+                            : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 hover:border-rose-500'
+                      }`}
+                    >
+                      {shopItem.completed ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                      ) : (
+                        <img
+                          src={`https://www.google.com/s2/favicons?domain=${encodeURIComponent(shopItem.shopDomain)}&sz=32`}
+                          alt=""
+                          className="w-3.5 h-3.5 rounded-sm shrink-0"
+                        />
+                      )}
+                      <span>
+                        {idx + 1}. {shopItem.shopName} ({shopItem.items.length})
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* In-App Browser Main Viewport */}
+              <div className="relative flex-1 overflow-y-auto bg-slate-50 dark:bg-[#090D15]">
+                {activeShopEmbeddable === null ? (
+                  <div className="h-full flex flex-col items-center justify-center gap-3 p-8 text-slate-500 dark:text-slate-400">
+                    <Loader2 className="w-7 h-7 animate-spin text-rose-700" />
+                    <p className="text-sm font-medium">Lade {activeShop.shopName} im In-App Browser…</p>
+                  </div>
+                ) : activeShopEmbeddable ? (
+                  <div className="h-full flex flex-col">
+                    <iframe
+                      src={activeShopUrl}
+                      title={activeShop.shopName}
+                      className="w-full flex-1 border-0 bg-white"
+                      sandbox="allow-same-origin allow-scripts allow-forms allow-popups"
+                    />
+                    <div className="px-4 py-2.5 bg-white/95 dark:bg-slate-900/95 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="text-slate-600 dark:text-slate-300 truncate">
+                        Lieferadresse: {firstName} {lastName}, {streetInput}, {postalCode} {city}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyDeliveryAddress()}
+                        className="px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 font-medium inline-flex items-center gap-1"
+                      >
+                        <Copy className="w-3.5 h-3.5" />
+                        {copiedAddress ? 'Kopiert!' : 'Adresse kopieren'}
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="max-w-2xl mx-auto p-5 sm:p-7 space-y-5">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div>
+                        <p className="text-xs text-rose-700 dark:text-rose-400 font-medium">
+                          Shop-Tab {activeShopIndex + 1} von {shopQueue.length} · {activeShop.shopName}
+                        </p>
+                        <h4 className="text-xl font-display font-semibold text-slate-900 dark:text-white">
+                          {activeShop.items.length} Artikel im {activeShop.shopName}-Warenkorb
+                        </h4>
+                      </div>
+                      <div className="sm:text-right">
+                        <span className="text-xs text-slate-500 dark:text-slate-400 block">Zwischensumme</span>
+                        <span className="text-xl font-semibold font-mono-num text-slate-900 dark:text-white">
+                          {formatMoney(activeShop.subtotal, mainCurrency)}
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Direct Store Pop-up Launcher */}
+                    <a
+                      href={activeShopUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={() => {
+                        unlockAudioContext();
+                        externalVisitRef.current = {
+                          shopIndex: activeShopIndex,
+                          launchedAt: Date.now(),
+                        };
+                      }}
+                      className="w-full min-h-[48px] px-5 py-3 rounded-2xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-sm font-semibold inline-flex items-center justify-center gap-2 shadow-lg hover:opacity-95 transition-opacity"
+                    >
+                      {activeShop.shopName}-Checkout jetzt öffnen &amp; bezahlen
+                      <ExternalLink className="w-4 h-4" />
+                    </a>
+
+                    {autoProgressNotice && (
+                      <div className="rounded-2xl bg-emerald-500/20 border border-emerald-500/40 px-4 py-3 text-xs text-emerald-900 dark:text-emerald-200 font-semibold">
+                        {autoProgressNotice}
+                      </div>
+                    )}
+
+                    {returnedFromStore ? (
+                      <div className="rounded-2xl bg-emerald-500/15 border border-emerald-500/35 px-4 py-3 text-xs text-emerald-900 dark:text-emerald-200 font-medium">
+                        Rückkehr von {activeShop.shopName} erkannt! {nextOpenShopIndex !== null ? `Du kannst jetzt direkt mit ${shopQueue[nextOpenShopIndex].shopName} fortfahren.` : 'Du kannst die Bestellung jetzt abschließen.'}
+                      </div>
+                    ) : (
+                      <div className="rounded-2xl bg-amber-500/10 border border-amber-500/30 px-4 py-3 text-xs text-amber-900 dark:text-amber-200">
+                        Sobald du auf „{activeShop.shopName}“ bezahlt hast und zur App zurückkehrst, wird dieser Shop automatisch geschlossen und der nächste Shop geöffnet.
+                      </div>
+                    )}
+
+                    {/* Items inside this shop's cart */}
+                    <div className="liquid-glass-card rounded-2xl divide-y divide-white/40 dark:divide-slate-800">
+                      {activeShop.items.map((item) => (
+                        <div key={item.id} className="p-3.5 flex items-center justify-between gap-3">
+                          <div className="flex items-center gap-3 min-w-0">
+                            <div className="w-12 h-12 rounded-xl bg-slate-100/80 dark:bg-slate-800/80 overflow-hidden shrink-0 flex items-center justify-center">
+                              {item.imageUrl ? (
+                                <img
+                                  src={item.imageUrl}
+                                  alt={item.title}
+                                  referrerPolicy="no-referrer"
+                                  className="w-full h-full object-cover"
+                                />
+                              ) : (
+                                <Package className="w-5 h-5 text-slate-400" />
+                              )}
+                            </div>
+                            <div className="min-w-0">
+                              <p className="text-sm font-medium text-slate-900 dark:text-white truncate">
+                                {item.title}
+                              </p>
+                              <p className="text-xs font-mono-num text-slate-500 dark:text-slate-400">
+                                {formatMoney(item.price, item.currency)}
+                              </p>
+                            </div>
+                          </div>
+                          <a
+                            href={item.productUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="liquid-glass-card px-3 py-2 rounded-xl text-xs font-medium text-slate-800 dark:text-slate-200 hover:opacity-90 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                          >
+                            Artikel öffnen <ExternalLink className="w-3.5 h-3.5" />
+                          </a>
+                        </div>
+                      ))}
+                    </div>
+
+                    {/* One-click Copy Delivery Address */}
+                    <div className="rounded-2xl bg-white/80 dark:bg-slate-900/70 border border-slate-200/80 dark:border-slate-800 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="text-xs text-slate-700 dark:text-slate-300">
+                        <span className="font-semibold block">Lieferadresse für {activeShop.shopName}:</span>
+                        <span>
+                          {firstName} {lastName}, {streetInput}, {postalCode} {city}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyDeliveryAddress()}
+                        className="liquid-glass-card px-3 py-2 rounded-xl text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                      >
+                        <Copy className="w-3.5 h-3.5" />
+                        {copiedAddress ? 'Kopiert!' : 'Adresse kopieren'}
+                      </button>
+                    </div>
+
+                    {/* Optional Tracking Number Entry */}
+                    <div className="rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-white/60 dark:bg-slate-900/50 p-4 space-y-3">
+                      <div className="flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300">
+                        <Truck className="w-4 h-4 text-rose-700 dark:text-rose-400" />
+                        <span>Sendungsnummer (optional — sonst später per Gmail importierbar)</span>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        <select
+                          value={activeShop.carrier}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setShopQueue((prev) =>
+                              prev.map((g, idx) => (idx === activeShopIndex ? { ...g, carrier: val } : g))
+                            );
+                          }}
+                          className="liquid-glass-input min-h-[42px] px-3 py-2 rounded-xl text-xs text-slate-900 dark:text-white"
+                        >
+                          {CARRIER_OPTIONS.map((c) => (
+                            <option key={c} value={c}>
+                              {c}
+                            </option>
+                          ))}
+                        </select>
+                        <input
+                          type="text"
+                          value={activeShop.trackingNumber}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setShopQueue((prev) =>
+                              prev.map((g, idx) => (idx === activeShopIndex ? { ...g, trackingNumber: val } : g))
+                            );
+                          }}
+                          placeholder="Sendungsnummer (optional)"
+                          className="liquid-glass-input sm:col-span-2 min-h-[42px] px-3.5 py-2 rounded-xl text-xs font-mono-num text-slate-900 dark:text-white"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Pinterest-style Bottom Bar: < | > | Red Pill Action | Share */}
+              <div className="h-16 px-4 sm:px-5 border-t border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-xl flex items-center justify-between gap-3 shrink-0">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={activeShopIndex <= 0}
+                    onClick={() => setActiveShopIndex((i) => (i !== null ? Math.max(0, i - 1) : 0))}
+                    aria-label="Vorheriger Shop"
+                    className="w-10 h-10 rounded-full flex items-center justify-center text-slate-700 dark:text-slate-200 disabled:opacity-30 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    <ChevronLeft className="w-5 h-5" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={activeShopIndex >= shopQueue.length - 1}
+                    onClick={() =>
+                      setActiveShopIndex((i) => (i !== null ? Math.min(shopQueue.length - 1, i + 1) : 0))
+                    }
+                    aria-label="Nächster Shop"
+                    className="w-10 h-10 rounded-full flex items-center justify-center text-slate-700 dark:text-slate-200 disabled:opacity-30 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    <ChevronRight className="w-5 h-5" />
                   </button>
                 </div>
 
-                {/* Optional Real Tracking Number Entry from Confirmation */}
-                <div className="rounded-2xl border border-slate-200/80 dark:border-slate-800 p-4 space-y-3">
-                  <div className="flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300">
-                    <Truck className="w-4 h-4 text-rose-700 dark:text-rose-400" />
-                    <span>Sendungsnummer (falls bereits angezeigt — sonst später per E-Mail importierbar)</span>
-                  </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                    <select
-                      value={activeShop.carrier}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        setShopQueue((prev) =>
-                          prev.map((g, idx) => (idx === activeShopIndex ? { ...g, carrier: val } : g))
-                        );
-                      }}
-                      className="liquid-glass-input min-h-[42px] px-3 py-2 rounded-xl text-xs text-slate-900 dark:text-white"
-                    >
-                      {CARRIER_OPTIONS.map((c) => (
-                        <option key={c} value={c}>
-                          {c}
-                        </option>
-                      ))}
-                    </select>
-                    <input
-                      type="text"
-                      value={activeShop.trackingNumber}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        setShopQueue((prev) =>
-                          prev.map((g, idx) => (idx === activeShopIndex ? { ...g, trackingNumber: val } : g))
-                        );
-                      }}
-                      placeholder="Sendungsnummer (optional)"
-                      className="liquid-glass-input sm:col-span-2 min-h-[42px] px-3.5 py-2 rounded-xl text-xs font-mono-num text-slate-900 dark:text-white"
-                    />
-                  </div>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleCloseCurrentShopAndAdvance()}
+                  className="min-h-[42px] px-5 sm:px-7 py-2 rounded-full bg-[#E60023] hover:bg-[#AD081B] text-white text-xs sm:text-sm font-semibold shadow-md transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0"
+                >
+                  <CheckCircle2 className="w-4 h-4" />
+                  {nextOpenShopIndex !== null
+                    ? `${activeShop.shopName} bezahlt & schließen → ${shopQueue[nextOpenShopIndex].shopName}`
+                    : 'Zahlung abgeschlossen & Geschenk senden'}
+                </button>
 
-                <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-2">
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                    Aus Sicherheitsgründen bezahlst du direkt im Original-Shop. Nach Abschluss geht es sofort weiter.
-                  </p>
-                  {activeShopIndex + 1 < shopQueue.length ? (
-                    <a
-                      href={getStoreLaunchUrl(shopQueue[activeShopIndex + 1])}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      onClick={() => handleAdvanceToNextShop()}
-                      className="w-full sm:w-auto min-h-[46px] px-6 py-2.5 rounded-xl bg-rose-800 hover:bg-rose-900 text-white text-sm font-medium inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0"
-                    >
-                      <CheckCircle2 className="w-4 h-4" />
-                      Bezahlt → {shopQueue[activeShopIndex + 1].shopName} öffnen
-                    </a>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => void handleCompleteShopPopup()}
-                      className="w-full sm:w-auto min-h-[46px] px-6 py-2.5 rounded-xl bg-rose-800 hover:bg-rose-900 text-white text-sm font-medium inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0"
-                    >
-                      <CheckCircle2 className="w-4 h-4" />
-                      Zahlung abgeschlossen &amp; Geschenk absenden
-                    </button>
-                  )}
-                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleShareShopLink(activeShop)}
+                  aria-label="Shop-Link teilen"
+                  className="w-10 h-10 rounded-full flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  <Share2 className="w-5 h-5" />
+                </button>
               </div>
             </motion.div>
           </div>
