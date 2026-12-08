@@ -1,0 +1,6 @@
+{
+  "name": "WunschBote",
+  "description": "Persönliche Wunschlisten- und Geschenk-Bestellplattform mit automatischer Produkterkennung, geteilter Eltern-Ansicht, Live-Sendungsverfolgung und animierter Bescherung.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

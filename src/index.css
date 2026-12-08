@@ -1,0 +1,155 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-display: 'Fraunces', Georgia, serif;
+    --font-sans: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, monospace;
+  }
+
+  body {
+    font-family: var(--font-sans);
+  }
+
+  h1, h2, .font-display {
+    font-family: var(--font-display);
+  }
+
+  .font-mono-num {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Liquid Glass Surface */
+.liquid-glass {
+  background: linear-gradient(
+    145deg,
+    rgba(255, 255, 255, 0.72) 0%,
+    rgba(255, 255, 255, 0.48) 100%
+  );
+  backdrop-filter: blur(28px) saturate(185%);
+  -webkit-backdrop-filter: blur(28px) saturate(185%);
+  border: 1px solid rgba(255, 255, 255, 0.65);
+  box-shadow:
+    inset 0 1px 1px 0 rgba(255, 255, 255, 0.85),
+    inset 0 -1px 1px 0 rgba(255, 255, 255, 0.25),
+    0 18px 42px -14px rgba(15, 23, 42, 0.12);
+}
+
+.dark .liquid-glass {
+  background: linear-gradient(
+    145deg,
+    rgba(24, 34, 54, 0.72) 0%,
+    rgba(13, 19, 33, 0.56) 100%
+  );
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow:
+    inset 0 1px 1px 0 rgba(255, 255, 255, 0.16),
+    inset 0 -1px 1px 0 rgba(255, 255, 255, 0.04),
+    0 20px 46px -14px rgba(0, 0, 0, 0.55);
+}
+
+.liquid-glass-card {
+  background: linear-gradient(
+    155deg,
+    rgba(255, 255, 255, 0.8) 0%,
+    rgba(255, 255, 255, 0.54) 100%
+  );
+  backdrop-filter: blur(24px) saturate(175%);
+  -webkit-backdrop-filter: blur(24px) saturate(175%);
+  border: 1px solid rgba(255, 255, 255, 0.72);
+  box-shadow:
+    inset 0 1px 1px 0 rgba(255, 255, 255, 0.9),
+    0 12px 32px -10px rgba(15, 23, 42, 0.1);
+}
+
+.dark .liquid-glass-card {
+  background: linear-gradient(
+    155deg,
+    rgba(30, 41, 59, 0.68) 0%,
+    rgba(15, 23, 42, 0.52) 100%
+  );
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  box-shadow:
+    inset 0 1px 1px 0 rgba(255, 255, 255, 0.14),
+    0 14px 36px -12px rgba(0, 0, 0, 0.48);
+}
+
+.liquid-glass-input {
+  background: rgba(255, 255, 255, 0.64);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+
+.dark .liquid-glass-input {
+  background: rgba(15, 23, 42, 0.58);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.3);
+}
+
+/* Top-Wunsch: Zuckerstangen-Rahmen (Candy Cane Frame) + Floating + Warm Glow */
+@keyframes candy-cane-shift {
+  0% {
+    background-position: 0 0;
+  }
+  100% {
+    background-position: 56px 56px;
+  }
+}
+
+@keyframes float-levitate {
+  0%, 100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-8px);
+  }
+}
+
+@keyframes warm-halo {
+  0%, 100% {
+    box-shadow:
+      0 14px 36px -6px rgba(190, 18, 60, 0.34),
+      0 0 28px 2px rgba(245, 158, 11, 0.28);
+  }
+  50% {
+    box-shadow:
+      0 22px 48px -4px rgba(190, 18, 60, 0.48),
+      0 0 42px 6px rgba(245, 158, 11, 0.42);
+  }
+}
+
+.candy-cane-frame {
+  padding: 5px;
+  border-radius: 1.35rem;
+  background-image: repeating-linear-gradient(
+    -45deg,
+    #be123c 0px,
+    #be123c 10px,
+    #fff8f3 10px,
+    #fff8f3 20px,
+    #d97706 20px,
+    #d97706 23px,
+    #fff8f3 23px,
+    #fff8f3 32px
+  );
+  background-size: 45px 45px;
+  animation:
+    candy-cane-shift 3.5s linear infinite,
+    float-levitate 4s ease-in-out infinite,
+    warm-halo 3.2s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .candy-cane-frame {
+    animation: none;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
